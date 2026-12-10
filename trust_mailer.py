@@ -1464,6 +1464,36 @@ def self_test_swap(report_path):
         return 1
 
 
+def self_test_update(report_path):
+    """Dùng khi build, sau khi phát hành: chạy trọn luồng của nút Cập nhật với GitHub thật.
+
+    Chờ tới khi GitHub trả về đúng bản vừa phát hành, tải về, thay file rồi mở bản mới
+    (bản mới ghi báo cáo qua --self-test).
+    """
+    try:
+        info, problem = None, "chưa hỏi được GitHub"
+        for _attempt in range(12):
+            try:
+                info = fetch_latest_release()
+                if parse_version(info["version"]) >= parse_version(APP_VERSION):
+                    break
+                problem = "GitHub vẫn trả về bản %s" % info["version"]
+            except MailerError as exc:
+                problem = str(exc)
+            info = None
+            time.sleep(5)
+        if info is None:
+            raise MailerError(problem)
+        _exe, new_path, _old = update_paths()
+        download_update(info, new_path)
+        apply_update(new_path, ["--self-test", report_path])
+        return 0
+    except Exception:
+        import traceback
+        Path(report_path).write_text("FAIL update\n" + traceback.format_exc(), encoding="utf-8")
+        return 1
+
+
 def main():
     if sys.platform == "win32":
         try:
@@ -1475,6 +1505,8 @@ def main():
         sys.exit(self_test(sys.argv[2]))
     if len(sys.argv) >= 3 and sys.argv[1] == "--self-test-swap":
         sys.exit(self_test_swap(sys.argv[2]))
+    if len(sys.argv) >= 3 and sys.argv[1] == "--self-test-update":
+        sys.exit(self_test_update(sys.argv[2]))
     app = App()
     if IS_WINDOWS_EXE:
         app.after(1500, app.cleanup_after_update)

@@ -87,3 +87,22 @@ jobs:
           if ($env:RELEASE_REPO -eq $env:GITHUB_REPOSITORY) { $options += @("--target", $env:GITHUB_SHA) }
           gh release create "v$env:VERSION" dist/TrustMailer.exe @options
           if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: Chạy thử nút Cập nhật với bản vừa phát hành
+        shell: pwsh
+        run: |
+          # File .exe tự hỏi GitHub bản mới nhất, tải về, đối chiếu, thay chính nó rồi mở bản mới.
+          New-Item -ItemType Directory e2e | Out-Null
+          Copy-Item dist\TrustMailer.exe e2e\TrustMailer.exe
+          $report = Join-Path $env:RUNNER_TEMP "e2e.txt"
+          $p = Start-Process -FilePath "e2e\TrustMailer.exe" -ArgumentList "--self-test-update", "`"$report`"" -Wait -PassThru
+          for ($i = 0; $i -lt 60 -and -not (Test-Path $report); $i++) { Start-Sleep -Seconds 1 }
+          if (Test-Path $report) { Get-Content $report } else { Write-Host "Khong co bao cao" }
+          Get-ChildItem e2e | Select-Object Name, Length
+          if ($p.ExitCode -ne 0 -or -not (Test-Path $report)) { exit 1 }
+          if (-not (Select-String -Path $report -SimpleMatch "OK version=$env:VERSION " -Quiet)) { exit 1 }
+          $published = (Get-FileHash dist\TrustMailer.exe -Algorithm SHA256).Hash
+          $downloaded = (Get-FileHash e2e\TrustMailer.exe -Algorithm SHA256).Hash
+          if ($published -ne $downloaded -or -not (Test-Path e2e\TrustMailer.old.exe)) {
+            Write-Host "File sau cap nhat khong khop ban phat hanh"; exit 1
+          }
