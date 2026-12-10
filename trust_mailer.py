@@ -259,7 +259,10 @@ def parse_recipients(csv_text, sent_log):
     if not table:
         raise MailerError("Sheet đang trống.")
     header = [h.strip().lower() for h in table[0]]
-    i_email = find_column(header, ("email", "e-mail", "mail"))
+    # Cột CC: tiêu đề có chữ "cc" đứng riêng ("Mail CC", "CC", "Email CC"). Tìm trước, để cột này
+    # không bị nhận nhầm là cột Email.
+    i_cc = next((i for i, h in enumerate(header) if re.search(r"(?<![a-z0-9])cc(?![a-z0-9])", h)), -1)
+    i_email = find_column([("" if i == i_cc else h) for i, h in enumerate(header)], ("email", "e-mail", "mail"))
     i_company = find_column(header, ("company", "công ty", "cong ty", "name", "tên"))
     i_status = find_column(header, ("status", "trạng thái", "trang thai"))
     if i_email < 0:
@@ -278,14 +281,23 @@ def parse_recipients(csv_text, sent_log):
             continue
         emails = [e for e in re.split(r"[\s;,]+", raw_email) if e]
         key = ",".join(sorted(e.lower() for e in emails))
+        # Mail CC: nhiều địa chỉ ngăn bằng dấu phẩy. Bỏ địa chỉ lặp lại và địa chỉ đã nằm ở cột Email.
+        cc, known = [], {e.lower() for e in emails}
+        for address in re.split(r"[\s;,]+", cell(raw, i_cc)):
+            if address and address.lower() not in known:
+                known.add(address.lower())
+                cc.append(address)
+        bad_cc = [e for e in cc if not EMAIL_RE.match(e)]
         row = {
-            "id": "r%d" % n, "rowNumber": n, "email": ", ".join(emails), "emails": emails,
+            "id": "r%d" % n, "rowNumber": n, "email": ", ".join(emails), "emails": emails, "cc": cc,
             "key": key, "company": company, "status": "pending", "note": "", "at": None,
         }
         logged = sent_log.get(key)
         if not emails or not all(EMAIL_RE.match(e) for e in emails):
             row["status"] = "invalid"
             row["note"] = "Email sai định dạng" if emails else "Thiếu email"
+        elif bad_cc:
+            row["status"], row["note"] = "invalid", "Mail CC sai định dạng: " + ", ".join(bad_cc)
         elif not company:
             row["status"], row["note"] = "invalid", "Thiếu tên công ty"
         elif key in seen:
@@ -651,6 +663,8 @@ def build_message(cfg, tpl, row):
     msg = EmailMessage()
     msg["From"] = formataddr((cfg["FROM_NAME"], cfg["FROM_EMAIL"]))
     msg["To"] = ", ".join(row["emails"])
+    if row.get("cc"):
+        msg["Cc"] = ", ".join(row["cc"])       # máy chủ gửi tới cả To lẫn Cc; người nhận thấy nhau
     msg["Subject"] = render_subject(tpl, row)
     msg["Date"] = formatdate(localtime=True)
     msg["Message-ID"] = make_msgid(domain=cfg["FROM_EMAIL"].rsplit("@", 1)[-1])
@@ -676,9 +690,10 @@ def write_preview(tpl, row):
         '<div style="max-width:760px;margin:24px auto;background:#fff;border:1px solid #dfe5ee;border-radius:10px">'
         '<div style="padding:16px 20px;border-bottom:1px solid #dfe5ee">'
         '<div style="font-size:17px;font-weight:bold;color:#152033">%s</div>'
-        '<div style="font-size:13px;color:#5d6b82;margin-top:4px">Tới: %s &lt;%s&gt;</div></div>'
+        '<div style="font-size:13px;color:#5d6b82;margin-top:4px">Tới: %s &lt;%s&gt;%s</div></div>'
         '<div style="padding:20px">%s</div></div></body></html>'
-    ) % (escape_html(subject), escape_html(row["company"]), escape_html(row["email"]), html)
+    ) % (escape_html(subject), escape_html(row["company"]), escape_html(row["email"]),
+         "<br>CC: " + escape_html(", ".join(row["cc"])) if row.get("cc") else "", html)
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     PREVIEW_FILE.write_text(page, encoding="utf-8")
     return PREVIEW_FILE
@@ -793,6 +808,8 @@ class SendJob(threading.Thread):
                     break
                 tag = "[%d/%d]" % (i + 1, total)
                 who = "%s <%s>" % (row["company"], row["email"])
+                if row.get("cc"):
+                    who += " (CC: %s)" % ", ".join(row["cc"])
                 self.row(row, "sending")
                 self.progress(current=row["id"])
                 try:
@@ -1482,16 +1499,17 @@ class App(tk.Tk):
         self.reload_btn.pack(side="right")
         ttk.Button(top, text="Mở Google Sheet", command=self.open_sheet).pack(side="right", padx=8)
 
-        columns = ("num", "company", "email", "status", "note")
+        columns = ("num", "company", "email", "cc", "status", "note")
         self.tree = ttk.Treeview(lst, columns=columns, show="headings", selectmode="none", height=4)
         for col, title, width, stretch in (
-                ("num", "#", 44, False), ("company", "CÔNG TY", 190, True), ("email", "EMAIL", 200, True),
-                ("status", "TRẠNG THÁI", 105, False), ("note", "GHI CHÚ", 190, True)):
+                ("num", "#", 40, False), ("company", "CÔNG TY", 170, True), ("email", "EMAIL", 180, True),
+                ("cc", "CC", 150, True), ("status", "TRẠNG THÁI", 100, False), ("note", "GHI CHÚ", 150, True)):
             self.tree.heading(col, text=title, anchor="w")
             self.tree.column(col, width=width, minwidth=40, stretch=stretch, anchor="w")
         for status, colors in ROW_COLORS.items():
             self.tree.tag_configure(status, **colors)
         self.tree.grid(row=1, column=0, sticky="nsew")
+        self.tree.bind("<Configure>", self._fit_columns, add="+")
         tree_scroll = ttk.Scrollbar(lst, command=self.tree.yview)
         tree_scroll.grid(row=1, column=1, sticky="ns")
         self.tree.configure(yscrollcommand=tree_scroll.set)
@@ -1869,7 +1887,7 @@ class App(tk.Tk):
             if row["company"] and row["emails"] and row["status"] not in ("invalid", "duplicate"):
                 return row
         return {"id": "sample", "company": "Golden Top Logistics (HK) Ltd.",
-                "email": "partner@example.com", "emails": ["partner@example.com"], "key": "sample"}
+                "email": "partner@example.com", "emails": ["partner@example.com"], "cc": [], "key": "sample"}
 
     def run_bg(self, work, on_ok=None, on_error=None):
         """Chạy tác vụ mạng ở luồng nền, trả kết quả về luồng giao diện.
@@ -1905,11 +1923,28 @@ class App(tk.Tk):
         if not ready:
             self.dry_var.set(True)
 
+    def _fit_columns(self, _event=None):
+        """Chia bề rộng bảng cho các cột để cột nào cũng nằm trong khung; cột CC chỉ hiện khi sheet có CC."""
+        has_cc = any(row.get("cc") for row in self.rows)
+        shown = [c for c in self.tree["columns"] if c != "cc" or has_cc]
+        if tuple(self.tree["displaycolumns"]) != tuple(shown):
+            self.tree["displaycolumns"] = shown
+        width = self.tree.winfo_width()
+        if width < 50:
+            return
+        fixed = {"num": 40, "status": 100}
+        weights = {"company": 5, "email": 6, "cc": 5, "note": 5}
+        total = sum(weights[c] for c in shown if c in weights)
+        rest = max(8 * total, width - 4 - sum(fixed.values()))
+        for col in shown:
+            self.tree.column(col, stretch=False,
+                             width=fixed[col] if col in fixed else int(rest * weights[col] / total))
+
     def _values(self, row):
         note = row["note"]
         if not note and row["at"] and row["status"] in ("sent", "failed"):
             note = "lúc " + clock(row["at"])
-        return (row["rowNumber"], row["company"] or "—", row["email"] or "—",
+        return (row["rowNumber"], row["company"] or "—", row["email"] or "—", ", ".join(row.get("cc") or []),
                 STATUS_LABEL.get(row["status"], row["status"]), note)
 
     def _render_rows(self):
@@ -1920,13 +1955,14 @@ class App(tk.Tk):
             self.empty_label.place_forget()
         else:
             if self.cfg["SHEET_ID"] or self.cfg["LOCAL_CSV"]:
-                text = ("Sheet chưa có dòng nào.\nĐiền cột Email và Company trong Google Sheet\n"
+                text = ("Sheet chưa có dòng nào.\nĐiền cột Email, Company (và Mail CC nếu cần)\n"
                         "rồi bấm «Tải lại từ Sheet».")
             else:
                 text = ("Chưa có link Google Sheet.\nBấm «Cài đặt» ở góc trên bên phải\n"
                         "rồi dán link danh sách vào.")
             self.empty_label.configure(text=text)
             self.empty_label.place(in_=self.tree, relx=0.5, rely=0.5, anchor="center")
+        self._fit_columns()
         self._render_counts()
 
     def _count(self, statuses):
@@ -2093,7 +2129,7 @@ class App(tk.Tk):
             self.show_error("Nhập một địa chỉ email hợp lệ để nhận mail thử.")
             return
         cfg, tpl = self.cfg, self.current_template()
-        row = dict(self.sample_row(), email=to, emails=[to])
+        row = dict(self.sample_row(), email=to, emails=[to], cc=[])     # mail thử không CC cho ai
 
         def work():
             smtp = open_smtp(cfg)
@@ -2131,10 +2167,13 @@ class App(tk.Tk):
             targets = targets[:limit]
         if not targets:
             return self.show_error("Không còn địa chỉ nào cần gửi.")
+        cc_rows = sum(1 for r in targets if r.get("cc"))
+        cc_total = sum(len(r.get("cc") or []) for r in targets)
+        cc_line = ("\nTrong đó %d mail có CC, tổng cộng %d địa chỉ CC." % (cc_rows, cc_total)) if cc_rows else ""
         if not dry and not self.confirm(
                 "Gửi thật %d mail?" % len(targets),
-                "Mail sẽ được gửi từ %s tới %d địa chỉ, cách nhau khoảng %d giây.\n\n"
-                "Mail đã gửi thì không thu hồi được." % (self.cfg["FROM_EMAIL"], len(targets), delay)):
+                "Mail sẽ được gửi từ %s tới %d địa chỉ, cách nhau khoảng %d giây.%s\n\n"
+                "Mail đã gửi thì không thu hồi được." % (self.cfg["FROM_EMAIL"], len(targets), delay, cc_line)):
             return
 
         self._save_template()

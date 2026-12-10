@@ -47,7 +47,12 @@ Vì vậy chỉ phải gửi file .exe cho mỗi người **một lần**; các 
 
 ## Cách dùng
 
-1. Điền danh sách vào Google Sheet với 3 cột `Email`, `Company`, `Status`, rồi bấm **Tải lại từ Sheet**.
+1. Điền danh sách vào Google Sheet với các cột `Email`, `Company`, `Mail CC`, `Status`, rồi bấm **Tải lại từ Sheet**.
+   - `Mail CC` không bắt buộc. Mỗi dòng ghi các địa chỉ cần CC, ngăn nhau bằng dấu phẩy
+     (ví dụ `a@x.com, b@y.com`). Mail gửi cho người ở cột `Email` sẽ CC thêm cho các địa chỉ này;
+     người nhận và người được CC nhìn thấy địa chỉ của nhau.
+   - Địa chỉ CC sai định dạng thì cả dòng bị đánh dấu «Bỏ qua» để bạn sửa, không gửi thiếu.
+   - Mail gửi thử (ô «Gửi thử 1 mail») không CC cho ai.
 2. Soạn tiêu đề và nội dung trong trình soạn thảo:
    - `{{Company}}` được thay bằng tên công ty của từng dòng (có nút **Chèn {{Company}}**).
    - Bôi đen chữ rồi bấm **B** / **I** / **U** (hoặc Ctrl+B / I / U) để in đậm, nghiêng, gạch chân.
