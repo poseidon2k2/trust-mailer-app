@@ -21,4 +21,5 @@ path.write_text(source, encoding="utf-8")
 
 with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_file:
     env_file.write("VERSION=%s\n" % version)
-print("Phiên bản %s, cập nhật từ %s" % (version, repo))
+# Chỉ in ký tự ASCII: console của máy build Windows không in được tiếng Việt.
+print("version %s, updates from %s" % (version, repo))

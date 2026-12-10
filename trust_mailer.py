@@ -924,7 +924,11 @@ class App(tk.Tk):
             (DATA_DIR / "error.log").write_text(detail, encoding="utf-8")
         except OSError:
             pass
-        sys.stderr.write(detail)
+        try:
+            if sys.stderr:  # bản .exe không có stderr
+                sys.stderr.write(detail)
+        except (OSError, ValueError):
+            pass
         messagebox.showerror("Trust Mailer", "Có lỗi bất ngờ:\n\n%s: %s" % (exc_type.__name__, exc), parent=self)
 
     def confirm(self, title, message):
