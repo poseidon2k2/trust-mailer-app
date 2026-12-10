@@ -7,6 +7,7 @@ Chỉ dùng thư viện có sẵn của Python, không cần cài thêm gì.
 
 import base64
 import csv
+import ctypes
 import functools
 import hashlib
 import io
@@ -986,6 +987,18 @@ def clock(ts):
     return time.strftime("%H:%M:%S", time.localtime(ts))
 
 
+def primary_button_down():
+    """Nút chuột chính có đang thật sự được giữ không. Chỉ biết chắc trên Windows; nơi khác coi như có."""
+    if sys.platform != "win32":
+        return True
+    try:
+        user32 = ctypes.windll.user32
+        key = 0x02 if user32.GetSystemMetrics(23) else 0x01     # người dùng đổi nút trái/phải
+        return bool(user32.GetAsyncKeyState(key) & 0x8000)
+    except Exception:
+        return True
+
+
 class EditorImage(tk.Canvas):
     """Một ảnh nằm trong ô soạn: bấm để chọn, kéo các nút vuông để đổi kích thước (giữ tỉ lệ).
 
@@ -1151,6 +1164,13 @@ class EditorImage(tk.Canvas):
 
     def _press(self, event):
         grip = self._grip_at(event.x, event.y)
+        text = self.app.body_text
+        self.app.stop_autoscroll()
+        text.tag_remove("sel", "1.0", "end")        # chọn ảnh thì bỏ vùng chữ đang bôi đen
+        try:
+            text.mark_set("insert", str(self))
+        except tk.TclError:
+            pass
         self.app.select_image(self)
         self.focus_set()
         if grip:
@@ -1398,18 +1418,31 @@ class App(tk.Tk):
         self.body_text.tag_raise("bi")
         self.body_text.tag_raise("sel")
         self.body_text.bind("<<Modified>>", self._on_body_modified)
-        self.body_text.bind("<Button-1>", lambda _e: self.select_image(None), add="+")
+        try:
+            self.body_text.tag_configure("sel", foreground="")     # bôi đen vẫn thấy màu chữ đã tô
+        except tk.TclError:
+            pass
+        self.mouse_down = False     # đang giữ chuột để bôi đen trong ô soạn
+        self.scan_after = None      # hẹn giờ của vòng tự cuộn khi kéo quá mép
+        self.scan_xy = (0, 0)
+        self.body_text.bind("<ButtonPress-1>", self._text_press, add="+")
+        self.body_text.bind("<ButtonRelease-1>", self._text_release, add="+")
+        self.body_text.bind("<B1-Motion>", self._text_drag, add="+")
+        self.body_text.bind("<B1-Leave>", self._text_drag_leave)
+        self.body_text.bind("<B1-Enter>", lambda _e: self.stop_autoscroll(), add="+")
         self.body_text.bind("<Configure>", self._on_editor_resize, add="+")
         modifier = "Command" if sys.platform == "darwin" else "Control"
         for key, flag in (("b", "b"), ("i", "i"), ("u", "u")):
             self.body_text.bind("<%s-%s>" % (modifier, key), lambda _e, f=flag: self.toggle_format(f) or "break")
         self.editor_images = {}     # tên ô ảnh trong ô soạn -> EditorImage
 
-        ttk.Label(left, style="Hint.TLabel", wraplength=480, justify="left", text=(
+        self.hint_label = ttk.Label(left, style="Hint.TLabel", wraplength=480, justify="left", text=(
             "{{Company}} được thay bằng tên công ty của từng dòng. Bôi đen chữ rồi bấm B / I / U để định dạng, "
             "A để tô màu (▾ chọn màu khác). Bấm vào ảnh rồi kéo các nút vuông để đổi kích thước; "
             "chuột phải vào ảnh để về cỡ gốc hoặc xoá."
-        )).grid(row=4, column=0, sticky="w")
+        ))
+        self.hint_label.grid(row=4, column=0, sticky="w")
+        left.bind("<Configure>", lambda e: self.hint_label.configure(wraplength=max(220, e.width - 34)), add="+")
         self.images_label = ttk.Label(left, style="Hint.TLabel")
         self.images_label.grid(row=5, column=0, sticky="w", pady=(2, 0))
 
@@ -1482,7 +1515,7 @@ class App(tk.Tk):
         ttk.Label(opts, text="Số mail tối đa lượt này").pack(side="left")
         self.limit_var = tk.StringVar()
         ttk.Entry(opts, width=7, textvariable=self.limit_var).pack(side="left", padx=6)
-        ttk.Label(opts, text="(để trống = gửi hết)", style="Hint.TLabel").pack(side="left")
+        ttk.Label(opts, text="(trống = hết)", style="Hint.TLabel").pack(side="left")
 
         run = ttk.Frame(send)
         run.grid(row=1, column=0, sticky="ew", pady=(10, 8))
@@ -1675,6 +1708,59 @@ class App(tk.Tk):
                 inserts.grid(row=0, column=1, sticky="w", padx=(gap, 0), pady=0)
             else:
                 inserts.grid(row=1, column=0, sticky="w", padx=0, pady=(4, 0))
+
+    # Kéo bôi đen ra ngoài mép ô soạn: Tk mặc định cuộn càng lúc càng nhanh và chỉ dừng khi nhận được
+    # sự kiện nhả chuột. Ô soạn nhỏ nên rất dễ bôi tràn tới cuối bài, và nếu sự kiện nhả chuột bị mất
+    # (hay gặp khi điều khiển máy từ xa) thì vùng bôi đen cứ chạy mãi. Ở đây tự cuộn chậm, có giới hạn,
+    # và mỗi nhịp đều kiểm tra nút chuột còn thật sự được giữ hay không.
+    def _text_press(self, _event):
+        self.stop_autoscroll()
+        self.mouse_down = True
+        self.select_image(None)
+
+    def _text_release(self, _event):
+        self.mouse_down = False
+        self.stop_autoscroll()
+
+    def _text_drag(self, event):
+        self.scan_xy = (event.x, event.y)
+
+    def _text_drag_leave(self, event):
+        self.scan_xy = (event.x, event.y)
+        self.stop_autoscroll()
+        self._autoscroll()
+        return "break"              # thay cho cách tự cuộn mặc định của Tk
+
+    def stop_autoscroll(self):
+        if self.scan_after:
+            self.after_cancel(self.scan_after)
+            self.scan_after = None
+        try:
+            self.tk.call("tk::CancelRepeat")
+        except tk.TclError:
+            pass
+
+    def _autoscroll(self):
+        self.scan_after = None
+        text = self.body_text
+        if not self.mouse_down or not primary_button_down():
+            self.mouse_down = False
+            return
+        x, y = self.scan_xy
+        height = text.winfo_height()
+        if y >= height:
+            distance = y - height
+        elif y < 0:
+            distance = y
+        else:
+            return
+        step = max(6, min(24, abs(distance) // 2 + 4))      # điểm ảnh mỗi nhịp: gần mép thì chậm
+        text.yview_scroll(step if distance >= 0 else -step, "pixels")
+        try:
+            self.tk.call("tk::TextSelectTo", text, x, y)
+        except tk.TclError:
+            return
+        self.scan_after = self.after(60, self._autoscroll)
 
     def _format_span(self):
         """Vùng sẽ được định dạng: vùng đang bôi đen, hoặc từ tại con trỏ; None nếu không có gì."""
