@@ -51,6 +51,8 @@ Vì vậy chỉ phải gửi file .exe cho mỗi người **một lần**; các 
 2. Soạn tiêu đề và nội dung trong trình soạn thảo:
    - `{{Company}}` được thay bằng tên công ty của từng dòng (có nút **Chèn {{Company}}**).
    - Bôi đen chữ rồi bấm **B** / **I** / **U** (hoặc Ctrl+B / I / U) để in đậm, nghiêng, gạch chân.
+   - **Màu chữ:** bôi đen chữ rồi bấm **A** để tô bằng màu đang chọn (vạch màu dưới chữ A); bấm **▾** để chọn
+     màu khác trong bảng màu, **Màu khác…** để tự pha màu, hoặc **Bỏ màu** để về màu đen.
    - Đặt con trỏ vào chỗ muốn có ảnh rồi bấm **Chèn ảnh…** (JPG, PNG, GIF).
    - **Đổi kích thước ảnh:** bấm vào ảnh để hiện khung chọn, rồi kéo các nút vuông ở góc/cạnh (ảnh luôn giữ
      đúng tỉ lệ; lúc kéo có hiện bề rộng tính bằng px). Mail gửi đi dùng đúng kích thước này.

@@ -59,6 +59,10 @@ IMAGES_DIR = DATA_DIR / "images"            # nơi lưu các ảnh người dùn
 IMAGE_TYPES = {".jpg": "jpeg", ".jpeg": "jpeg", ".png": "png", ".gif": "gif"}
 MAIL_IMAGE_WIDTH = 650                      # bề rộng cột nội dung mail = bề rộng tối đa của ảnh
 MAIL_FONT = "font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:1.6;color:#1a1a1a"
+TEXT_COLORS = [                             # bảng màu chữ có sẵn trong trình soạn thảo
+    ("Đỏ", "#ff0000"), ("Đỏ đậm", "#c00000"), ("Cam", "#ed7d31"), ("Xanh lá", "#00a651"),
+    ("Xanh dương", "#0070c0"), ("Xanh đậm", "#1f3864"), ("Tím", "#7030a0"), ("Xám", "#7f7f7f"),
+]
 MIN_IMAGE_WIDTH = 16                        # bề rộng nhỏ nhất khi kéo thu ảnh
 MAX_STORED_WIDTH = 1300                     # ảnh rộng hơn mức này được thu nhỏ khi chèn
 
@@ -325,7 +329,8 @@ def text_to_html(text):
 # ---------------------------------------------------------------------- tài liệu soạn thảo
 #
 # Nội dung mail là một danh sách các mẩu ("doc"), theo đúng thứ tự xuất hiện:
-#   {"text": "...", "b": True, "i": True, "u": True}   đoạn chữ, kèm định dạng nếu có
+#   {"text": "...", "b": True, "i": True, "u": True, "c": "#ff0000"}
+#                                                      đoạn chữ, kèm định dạng và màu chữ nếu có
 #   {"image": "<tên ảnh>"}                             một ảnh chèn tại vị trí đó
 # Tên ảnh là tên file trong data/images, riêng "@banner" là hình banner đi kèm chương trình.
 
@@ -339,6 +344,16 @@ def legacy_to_doc(body, with_banner=True):
         doc.append({"text": "\n\n"})
         doc.append({"image": BANNER_REF})
     return normalize_doc(doc)
+
+
+def clean_color(value):
+    """Màu dạng #rrggbb (chữ thường), hoặc None nếu không hợp lệ."""
+    value = str(value or "").strip().lower()
+    return value if re.fullmatch(r"#[0-9a-f]{6}", value) else None
+
+
+def same_style(a, b):
+    return all(bool(a.get(f)) == bool(b.get(f)) for f in "biu") and a.get("c") == b.get("c")
 
 
 def normalize_doc(doc):
@@ -357,8 +372,10 @@ def normalize_doc(doc):
             for flag in "biu":
                 if item.get(flag):
                     piece[flag] = True
+            if clean_color(item.get("c")):
+                piece["c"] = clean_color(item["c"])
             last = clean[-1] if clean else None
-            if last and "text" in last and all(bool(last.get(f)) == bool(piece.get(f)) for f in "biu"):
+            if last and "text" in last and same_style(last, piece):
                 last["text"] += piece["text"]
             else:
                 clean.append(piece)
@@ -591,6 +608,8 @@ def render_html(doc, row, src_for):
             chunk = "<em>%s</em>" % chunk
         if item.get("u"):
             chunk = "<u>%s</u>" % chunk
+        if item.get("c"):
+            chunk = '<span style="color:%s">%s</span>' % (item["c"], chunk)
         parts.append(chunk)
     # Nội dung nằm trong một cột rộng đúng 650px, bằng bề rộng lớn nhất của ảnh: ảnh kéo hết ô soạn
     # thì cũng rộng hết phần nội dung mail. Outlook (Windows) bỏ qua max-width nên cần thêm một bảng
@@ -948,7 +967,7 @@ def apply_update(new_path, extra_args=(), exe=None, launch=True):
 
 import tkinter as tk  # noqa: E402
 from tkinter import font as tkfont  # noqa: E402
-from tkinter import filedialog, messagebox, ttk  # noqa: E402
+from tkinter import colorchooser, filedialog, messagebox, ttk  # noqa: E402
 
 NAVY, NAVY_DEEP, RED = "#0b2f6b", "#082250", "#d4202c"
 INK, MUTED, BG, LINE = "#152033", "#5d6b82", "#f3f5f9", "#c9d2df"
@@ -1244,7 +1263,8 @@ class App(tk.Tk):
         s.configure("TEntry", fieldbackground="#ffffff", padding=5)
         s.configure("TSpinbox", fieldbackground="#ffffff", padding=5, arrowsize=14)
         s.configure("TButton", padding=(12, 6), background="#ffffff")
-        s.configure("Tool.TButton", padding=(8, 4))
+        s.configure("Tool.TButton", padding=(8, 4), width=0)      # rộng vừa đủ chữ
+        s.configure("Arrow.Tool.TButton", padding=(3, 4), width=0)
         s.map("TButton", background=[("disabled", "#eceff4"), ("active", "#e9eef6")],
               foreground=[("disabled", "#9aa3b2")])
         for name, color, hover in (("Primary", NAVY, NAVY_DEEP), ("Danger", RED, "#b51a25")):
@@ -1318,18 +1338,49 @@ class App(tk.Tk):
         self.editor_fonts["bi"].configure(weight="bold", slant="italic")
         self.editor_fonts["u"].configure(underline=True)
 
-        tools = ttk.Frame(editor)
-        tools.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 4))
+        # Thanh công cụ gồm 2 nhóm: định dạng chữ và chèn. Khi cửa sổ hẹp, nhóm chèn tự xuống dòng dưới.
+        toolbar = ttk.Frame(editor)
+        toolbar.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 4))
+        tools = ttk.Frame(toolbar)
+        tools.grid(row=0, column=0, sticky="w")
+        inserts = ttk.Frame(toolbar)
+        self.toolbar, self.tool_groups, self.toolbar_rows = toolbar, (tools, inserts), 0
+        toolbar.bind("<Configure>", self._layout_toolbar)
         for label, flag in (("B", "b"), ("I", "i"), ("U", "u")):
             style = "Tool%s.TButton" % flag.upper()
             ttk.Style(self).configure(style, font=self.editor_fonts[flag], padding=(4, 4))
-            ttk.Button(tools, text=label, width=3, style=style, takefocus=False,
+            ttk.Button(tools, text=label, width=2, style=style, takefocus=False,
                        command=lambda f=flag: self.toggle_format(f)).pack(side="left", padx=(0, 4))
-        ttk.Separator(tools, orient="vertical").pack(side="left", fill="y", padx=6, pady=2)
-        ttk.Button(tools, text="Chèn ảnh…", takefocus=False, style="Tool.TButton",
+        # Màu chữ: nút «A» tô bằng màu đang chọn (vạch màu dưới chữ A), nút «▾» mở bảng màu.
+        self.text_color = TEXT_COLORS[0][1]
+        self.color_swatch = tk.PhotoImage(master=self, width=18, height=4)
+        self.color_swatch.put(self.text_color, to=(0, 0, 18, 4))
+        ttk.Style(self).configure("ToolColor.TButton", font=self.editor_fonts["b"], padding=(4, 1))
+        self.color_btn = ttk.Button(tools, text="A", image=self.color_swatch, compound="bottom", width=2,
+                                    style="ToolColor.TButton", takefocus=False,
+                                    command=lambda: self.set_color(self.text_color))
+        self.color_btn.pack(side="left")
+        self.color_menu = tk.Menu(self, tearoff=0)
+        self.menu_swatches = []
+        for name, color in TEXT_COLORS:
+            swatch = tk.PhotoImage(master=self, width=16, height=16)
+            swatch.put(color, to=(0, 0, 16, 16))
+            self.menu_swatches.append(swatch)
+            self.color_menu.add_command(label="  " + name, image=swatch, compound="left",
+                                        command=lambda c=color: self.set_color(c, self.color_span))
+        self.color_menu.add_separator()
+        self.color_menu.add_command(label="Màu khác…", command=self.pick_color)
+        self.color_menu.add_command(label="Bỏ màu (về màu đen)",
+                                    command=lambda: self.set_color(None, self.color_span))
+        self.color_span = None      # vùng chữ đang bôi đen lúc mở bảng màu
+        self.color_menu_btn = ttk.Button(tools, text="▾", takefocus=False, style="Arrow.Tool.TButton",
+                                         command=self.open_color_menu)
+        self.color_menu_btn.pack(side="left", padx=(1, 0))
+        ttk.Button(inserts, text="Chèn ảnh…", takefocus=False, style="Tool.TButton",
                    command=self.insert_image).pack(side="left", padx=(0, 4))
-        ttk.Button(tools, text="Chèn {{Company}}", takefocus=False, style="Tool.TButton",
+        ttk.Button(inserts, text="Chèn {{Company}}", takefocus=False, style="Tool.TButton",
                    command=self.insert_company).pack(side="left")
+        self._layout_toolbar()
 
         self.body_text = tk.Text(editor, wrap="word", undo=True, height=8, width=20, bg="#ffffff", fg=INK,
                                  insertbackground=INK, relief="solid", bd=1, highlightthickness=0,
@@ -1355,9 +1406,9 @@ class App(tk.Tk):
         self.editor_images = {}     # tên ô ảnh trong ô soạn -> EditorImage
 
         ttk.Label(left, style="Hint.TLabel", wraplength=480, justify="left", text=(
-            "{{Company}} sẽ được thay bằng tên công ty của từng dòng trong sheet. "
-            "Bôi đen chữ rồi bấm B / I / U để định dạng. Đặt con trỏ vào chỗ cần rồi bấm «Chèn ảnh…». "
-            "Bấm vào ảnh rồi kéo các nút vuông để đổi kích thước; bấm chuột phải vào ảnh để về cỡ gốc hoặc xoá."
+            "{{Company}} được thay bằng tên công ty của từng dòng. Bôi đen chữ rồi bấm B / I / U để định dạng, "
+            "A để tô màu (▾ chọn màu khác). Bấm vào ảnh rồi kéo các nút vuông để đổi kích thước; "
+            "chuột phải vào ảnh để về cỡ gốc hoặc xoá."
         )).grid(row=4, column=0, sticky="w")
         self.images_label = ttk.Label(left, style="Hint.TLabel")
         self.images_label.grid(row=5, column=0, sticky="w", pady=(2, 0))
@@ -1519,6 +1570,9 @@ class App(tk.Tk):
                 for flag in "biu":
                     if flag in active:
                         piece[flag] = True
+                colors = [tag[1:] for tag in active if tag.startswith("c#")]
+                if colors:
+                    piece["c"] = colors[0]
                 doc.append(piece)
             elif kind == "window" and value in self.editor_images:
                 widget = self.editor_images[value]
@@ -1536,7 +1590,10 @@ class App(tk.Tk):
             if "image" in item:
                 self._embed_image("end-1c", item["image"], item.get("w"))
             else:
-                text.insert("end-1c", item["text"], tuple(f for f in "biu" if item.get(f)))
+                tags = [f for f in "biu" if item.get(f)]
+                if item.get("c"):
+                    tags.append(self._color_tag(item["c"]))
+                text.insert("end-1c", item["text"], tuple(tags))
         self._sync_bold_italic()
         text.edit_reset()
         text.edit_modified(False)
@@ -1606,15 +1663,70 @@ class App(tk.Tk):
         ranges = [str(i) for i in self.body_text.tag_ranges(tag)]
         return list(zip(ranges[0::2], ranges[1::2]))
 
-    def toggle_format(self, flag):
-        """Bật/tắt đậm (b), nghiêng (i), gạch chân (u) cho vùng bôi đen, hoặc cho từ tại con trỏ."""
+    def _layout_toolbar(self, _event=None):
+        """Nhóm nút chèn nằm cùng hàng với nhóm định dạng nếu đủ chỗ, không thì xuống hàng dưới."""
+        tools, inserts = self.tool_groups
+        gap = 14
+        width = self.toolbar.winfo_width()
+        rows = 2 if 1 < width < tools.winfo_reqwidth() + gap + inserts.winfo_reqwidth() else 1
+        if rows != self.toolbar_rows:
+            self.toolbar_rows = rows
+            if rows == 1:
+                inserts.grid(row=0, column=1, sticky="w", padx=(gap, 0), pady=0)
+            else:
+                inserts.grid(row=1, column=0, sticky="w", padx=0, pady=(4, 0))
+
+    def _format_span(self):
+        """Vùng sẽ được định dạng: vùng đang bôi đen, hoặc từ tại con trỏ; None nếu không có gì."""
         text = self.body_text
         try:
             first, last = text.index("sel.first"), text.index("sel.last")
         except tk.TclError:
             first, last = text.index("insert wordstart"), text.index("insert wordend")
-        if text.compare(first, ">=", last):
+        return (first, last) if text.compare(first, "<", last) else None
+
+    def _color_tag(self, color):
+        tag = "c" + color
+        self.body_text.tag_configure(tag, foreground=color)
+        self.body_text.tag_raise("sel")         # vùng bôi đen vẫn hiện màu chọn chứ không theo màu chữ
+        return tag
+
+    def set_color(self, color, span=None):
+        """Tô màu chữ (color=None: bỏ màu) cho vùng bôi đen hoặc từ tại con trỏ."""
+        text = self.body_text
+        span = span or self._format_span()
+        self.color_span = None
+        if not span:
             return
+        for tag in text.tag_names():
+            if tag.startswith("c#"):
+                text.tag_remove(tag, *span)
+        if color:
+            text.tag_add(self._color_tag(color), *span)
+            self.text_color = color             # nút «A» nhớ màu vừa dùng
+            self.color_swatch.put(color, to=(0, 0, 18, 4))
+        self._queue_save()
+
+    def open_color_menu(self):
+        self.color_span = self._format_span()   # giữ lại vùng chọn phòng khi mở bảng màu làm mất nó
+        button = self.color_btn
+        self.color_menu.tk_popup(button.winfo_rootx(), button.winfo_rooty() + button.winfo_height())
+
+    def pick_color(self):
+        span = self.color_span or self._format_span()
+        _rgb, chosen = colorchooser.askcolor(color=self.text_color, parent=self, title="Chọn màu chữ")
+        color = clean_color(chosen)
+        if color:
+            self.set_color(color, span)
+        self.body_text.focus_set()
+
+    def toggle_format(self, flag):
+        """Bật/tắt đậm (b), nghiêng (i), gạch chân (u) cho vùng bôi đen, hoặc cho từ tại con trỏ."""
+        text = self.body_text
+        span = self._format_span()
+        if not span:
+            return
+        first, last = span
         covered = any(text.compare(start, "<=", first) and text.compare(end, ">=", last)
                       for start, end in self._tag_ranges(flag))
         if covered:
@@ -2152,6 +2264,10 @@ def self_test(report_path):
         assert "image/jpeg" in parts and "text/html" in parts, parts
         assert row["company"] in msg.get_body(("plain",)).get_content()
         assert "<strong>Why Join Trust?</strong>" in msg.get_body(("html",)).get_content()
+        app.set_doc([{"text": "Join "}, {"text": "Trust"}])
+        app.set_color("#ff0000", ("1.5", "1.10"))
+        assert app.get_doc() == [{"text": "Join "}, {"text": "Trust", "c": "#ff0000"}], app.get_doc()
+        assert '<span style="color:#ff0000">Trust</span>' in render_html(app.get_doc(), row, None)
         result = "OK version=%s tk=%s banner=%s img=%s" % (
             APP_VERSION, app.tk.call("info", "patchlevel"), BANNER_FILE.stat().st_size, image_engine())
         app.destroy()
