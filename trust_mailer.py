@@ -10,6 +10,7 @@ import csv
 import ctypes
 import functools
 import hashlib
+import imaplib
 import io
 import json
 import os
@@ -77,6 +78,11 @@ CONFIG_DEFAULTS = {
     "SHEET_ID": "",   # mỗi máy dán link Google Sheet trong «Cài đặt»; không ghi sẵn vào mã công khai
     "SHEET_GID": "0",
     "LOCAL_CSV": "",
+    # Chép mỗi mail đã gửi vào thư mục «Đã gửi» của hộp thư (qua IMAP, cùng tài khoản và mật khẩu).
+    "SAVE_SENT": "1",
+    "IMAP_HOST": "",          # để trống = dùng luôn máy chủ SMTP
+    "IMAP_PORT": "993",
+    "SENT_FOLDER": "",        # để trống = tự tìm thư mục Đã gửi
 }
 
 DEFAULT_SUBJECT = "Join Trust Logistics Network – More Connections, Bigger Opportunities"
@@ -745,6 +751,8 @@ def _decode(value):
 def explain(exc):
     if isinstance(exc, MailerError):
         return str(exc)
+    if isinstance(exc, imaplib.IMAP4.error):
+        return "Máy chủ hộp thư (IMAP) báo lỗi: %s" % (_decode(exc.args[0] if exc.args else exc) or "không rõ")
     if is_auth_error(exc):
         return "Máy chủ từ chối đăng nhập — sai tài khoản hoặc mật khẩu SMTP."
     if isinstance(exc, smtplib.SMTPRecipientsRefused):
@@ -759,6 +767,138 @@ def explain(exc):
     if isinstance(exc, (smtplib.SMTPServerDisconnected, ConnectionError, socket.gaierror, OSError)):
         return "Không kết nối được máy chủ mail (%s)." % _decode(exc)
     return _decode(exc) or exc.__class__.__name__
+
+
+# ---------------------------------------------------------------------- lưu vào thư mục Đã gửi
+#
+# Gửi qua SMTP chỉ đưa mail đi; bản nằm trong «Đã gửi» là do phần mềm mail tự chép vào hộp thư.
+# Ở đây làm đúng việc đó: đăng nhập hộp thư bằng IMAP rồi chép (APPEND) mail vừa gửi vào thư mục Đã gửi.
+
+SENT_FOLDER_NAMES = ("sent", "sent items", "sent messages", "sent mail", "đã gửi", "thư đã gửi")
+
+
+def save_sent_enabled(cfg):
+    return str(cfg.get("SAVE_SENT", "1")).strip().lower() not in ("", "0", "no", "false", "off")
+
+
+def open_imap(cfg):
+    host = (cfg.get("IMAP_HOST") or "").strip() or cfg["SMTP_HOST"]
+    port = int(cfg.get("IMAP_PORT") or 993)
+    context = ssl.create_default_context()
+    extra = {"timeout": 30} if sys.version_info >= (3, 9) else {}
+    if port == 993:
+        imap = imaplib.IMAP4_SSL(host, port, ssl_context=context, **extra)
+    else:
+        imap = imaplib.IMAP4(host, port, **extra)
+        if "STARTTLS" in imap.capabilities:
+            imap.starttls(ssl_context=context)
+        elif host not in ("localhost", "127.0.0.1"):
+            close_imap(imap)
+            raise MailerError("Máy chủ hộp thư không hỗ trợ mã hoá ở cổng %d — hãy dùng cổng 993." % port)
+    try:
+        imap.login(cfg["SMTP_USER"], cfg["SMTP_PASS"])
+    except imaplib.IMAP4.error:
+        close_imap(imap)
+        raise MailerError("Hộp thư từ chối đăng nhập (IMAP) — sai tài khoản hoặc mật khẩu.")
+    return imap
+
+
+def close_imap(imap):
+    try:
+        imap.logout()
+    except Exception:
+        try:
+            imap.shutdown()
+        except Exception:
+            pass
+
+
+def parse_imap_list(lines):
+    """Đọc trả lời của lệnh LIST thành [(các cờ viết thường, dấu ngăn cấp thư mục, tên thư mục)]."""
+    folders = []
+    for line in lines or []:
+        literal = None
+        if isinstance(line, tuple):                 # tên thư mục gửi dạng literal: (b'(..) "." {5}', b'tên')
+            line, literal = line[0], line[1]
+        if not isinstance(line, bytes):
+            continue
+        m = re.match(rb'\s*\((?P<flags>[^)]*)\)\s+(?P<delim>"(?:[^"\\]|\\.)*"|NIL)\s*(?P<name>.*)$', line, re.S)
+        if not m:
+            continue
+        flags = {f.lower() for f in m.group("flags").decode("ascii", "replace").split()}
+        delim = m.group("delim").decode("ascii", "replace")
+        delim = "" if delim == "NIL" else delim[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+        raw = literal if literal is not None else m.group("name").strip()
+        name = raw.decode("utf-8", "replace")
+        if literal is None and len(name) >= 2 and name[0] == name[-1] == '"':
+            name = re.sub(r"\\(.)", r"\1", name[1:-1])
+        if name:
+            folders.append((flags, delim, name))
+    return folders
+
+
+def find_sent_folder(imap, preferred=""):
+    """Tên thư mục Đã gửi của hộp thư: theo cờ \\Sent máy chủ đánh dấu, không có thì theo tên quen thuộc."""
+    if preferred:
+        return preferred
+    typ, data = imap.list()
+    folders = [f for f in parse_imap_list(data) if "\\noselect" not in f[0] and "\\nonexistent" not in f[0]]
+    for flags, _delim, name in folders:
+        if "\\sent" in flags:
+            return name
+    for wanted in SENT_FOLDER_NAMES:
+        for _flags, delim, name in folders:
+            if (name.split(delim)[-1] if delim else name).lower() == wanted:
+                return name
+    raise MailerError("Không tìm thấy thư mục Đã gửi trong hộp thư. "
+                      "Ghi tên thư mục vào dòng SENT_FOLDER= trong file .env cạnh chương trình.")
+
+
+def append_sent(imap, folder, msg):
+    data = msg.as_bytes(policy=msg.policy.clone(linesep="\r\n"))
+    mailbox = '"%s"' % folder.replace("\\", "\\\\").replace('"', '\\"')
+    typ, resp = imap.append(mailbox, "\\Seen", imaplib.Time2Internaldate(time.time()), data)
+    if typ != "OK":
+        reason = _decode(resp[0]) if resp else typ
+        if "quota" in reason.lower():
+            reason = "hộp thư đã đầy (%s)" % reason
+        raise MailerError("Hộp thư không nhận bản lưu vào «%s»: %s" % (folder, reason))
+
+
+class SentSaver:
+    """Chép mail đã gửi vào thư mục Đã gửi. Lỗi ở đây không làm hỏng việc gửi: gặp lỗi thì tự tắt
+    cho hết lượt (để không bắt mỗi mail chờ một máy chủ đang hỏng) và giữ lại lý do."""
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.enabled = save_sent_enabled(cfg)
+        self.imap, self.folder = None, None
+        self.saved, self.error = 0, ""
+
+    def save(self, msg):
+        """Trả về True nếu đã lưu được."""
+        if not self.enabled:
+            return False
+        for attempt in (1, 2):
+            try:
+                if self.imap is None:
+                    self.imap = open_imap(self.cfg)
+                    self.folder = find_sent_folder(self.imap, (self.cfg.get("SENT_FOLDER") or "").strip())
+                append_sent(self.imap, self.folder, msg)
+                self.saved += 1
+                return True
+            except Exception as exc:
+                self.close()
+                self.error = explain(exc)
+                if isinstance(exc, MailerError):       # sai mật khẩu, không có thư mục, hộp thư đầy…
+                    break                              # thử lại cũng vậy; lỗi đường truyền thì nối lại 1 lần
+        self.enabled = False
+        return False
+
+    def close(self):
+        if self.imap is not None:
+            close_imap(self.imap)
+            self.imap = None
 
 
 def send_one(cfg, smtp, msg):
@@ -796,6 +936,8 @@ class SendJob(threading.Thread):
 
     def run(self):
         smtp = None
+        saver = SentSaver(self.cfg)
+        save_wanted = saver.enabled and not self.dry_run
         aborted, message = False, ""
         total = len(self.rows)
         try:
@@ -823,12 +965,19 @@ class SendJob(threading.Thread):
                         note = ""
                         if refused:
                             note = "Bị từ chối một phần: " + ", ".join(refused)
+                        was_enabled = saver.enabled
+                        saved = saver.save(msg)
                         self.sent_log[row["key"]] = {
                             "status": "sent", "at": time.time(), "company": row["company"],
-                            "messageId": msg["Message-ID"]}
+                            "messageId": msg["Message-ID"], "savedToSent": saved}
                         write_json(LOG_FILE, self.sent_log)
                         self.row(row, "sent", note)
                         self.log("ok", "%s Đã gửi %s" % (tag, who))
+                        if saved and saver.saved == 1:
+                            self.log("info", "Mail đã gửi được lưu vào thư mục «%s» của hộp thư." % saver.folder)
+                        elif was_enabled and not saved:
+                            self.log("error", "Không lưu được vào thư mục Đã gửi: %s Việc gửi vẫn tiếp tục, "
+                                              "nhưng từ mail này trở đi lượt này không lưu bản sao." % saver.error)
                     self.sent += 1
                     streak = 0
                 except Exception as exc:  # lỗi của riêng người nhận này
@@ -856,7 +1005,11 @@ class SendJob(threading.Thread):
         finally:
             if smtp is not None:
                 close_smtp(smtp)
+            saver.close()
 
+        if save_wanted and self.sent:
+            self.log("info" if saver.saved == self.sent else "error",
+                     "Đã lưu %d/%d mail vào thư mục Đã gửi." % (saver.saved, self.sent))
         state = "error" if aborted else ("stopped" if self.stop_event.is_set() else "done")
         label = {"error": "Dừng vì lỗi", "stopped": "Đã dừng theo yêu cầu", "done": "Hoàn tất"}[state]
         self.log("error" if aborted else "info", "%s: %d thành công, %d lỗi, trên tổng %d.%s" % (
@@ -2120,8 +2273,24 @@ class App(tk.Tk):
 
     def verify_smtp(self):
         cfg = self.cfg
-        self.run_bg(lambda: close_smtp(open_smtp(cfg)),
-                    lambda _r: self.show_info("Kết nối mail", "Kết nối và đăng nhập máy chủ mail thành công."))
+
+        def work():
+            close_smtp(open_smtp(cfg))
+            if not save_sent_enabled(cfg):
+                return "Kết nối và đăng nhập máy chủ mail thành công."
+            try:
+                imap = open_imap(cfg)
+                try:
+                    folder = find_sent_folder(imap, (cfg.get("SENT_FOLDER") or "").strip())
+                finally:
+                    close_imap(imap)
+            except Exception as exc:
+                return ("Kết nối và đăng nhập máy chủ gửi mail thành công.\n\n"
+                        "Nhưng chưa lưu được vào thư mục Đã gửi: %s" % explain(exc))
+            return ("Kết nối và đăng nhập máy chủ mail thành công.\n\n"
+                    "Mail đã gửi sẽ được lưu vào thư mục «%s» của hộp thư." % folder)
+
+        self.run_bg(work, lambda text: self.show_info("Kết nối mail", text))
 
     def send_test(self):
         to = self.test_var.get().strip()
@@ -2132,15 +2301,24 @@ class App(tk.Tk):
         row = dict(self.sample_row(), email=to, emails=[to], cc=[])     # mail thử không CC cho ai
 
         def work():
+            msg = build_message(cfg, tpl, row)
             smtp = open_smtp(cfg)
             try:
-                smtp.send_message(build_message(cfg, tpl, row))
+                smtp.send_message(msg)
             finally:
                 close_smtp(smtp)
+            saver = SentSaver(cfg)
+            if not saver.enabled:
+                return ""
+            try:
+                return ("Đã lưu vào thư mục «%s» của hộp thư." % saver.folder if saver.save(msg)
+                        else "Chưa lưu được vào thư mục Đã gửi: %s" % saver.error)
+            finally:
+                saver.close()
 
-        def done(_result):
-            self.add_log("info", "Đã gửi mail thử tới %s (mẫu công ty: %s)." % (to, row["company"]))
-            self.show_info("Gửi thử", "Đã gửi mail thử tới %s." % to)
+        def done(saved_note):
+            self.add_log("info", "Đã gửi mail thử tới %s (mẫu công ty: %s). %s" % (to, row["company"], saved_note))
+            self.show_info("Gửi thử", ("Đã gửi mail thử tới %s.\n\n%s" % (to, saved_note)).strip())
 
         self.run_bg(work, done)
 
@@ -2322,12 +2500,16 @@ class SettingsDialog(tk.Toplevel):
             self.vars[key] = var
             ttk.Entry(frame, textvariable=var, width=46, show="•" if secret else "").grid(
                 row=i, column=1, sticky="ew", pady=5)
+        self.save_sent_var = tk.BooleanVar(value=save_sent_enabled(app.cfg))
+        ttk.Checkbutton(frame, variable=self.save_sent_var,
+                        text="Lưu mail đã gửi vào thư mục «Đã gửi» của hộp thư").grid(
+            row=len(self.FIELDS), column=0, columnspan=2, sticky="w", pady=(8, 0))
         ttk.Label(frame, style="Hint.TLabel", wraplength=470, justify="left", text=(
             "Mật khẩu được lưu trong file .env cạnh chương trình, chỉ nằm trên máy này. "
             "Sheet cần bật chia sẻ «Bất kỳ ai có đường liên kết đều xem được»."
-        )).grid(row=len(self.FIELDS), column=0, columnspan=2, sticky="w", pady=(8, 12))
+        )).grid(row=len(self.FIELDS) + 1, column=0, columnspan=2, sticky="w", pady=(8, 12))
         buttons = ttk.Frame(frame)
-        buttons.grid(row=len(self.FIELDS) + 1, column=0, columnspan=2, sticky="e")
+        buttons.grid(row=len(self.FIELDS) + 2, column=0, columnspan=2, sticky="e")
         ttk.Button(buttons, text="Huỷ", command=self.destroy).pack(side="left", padx=8)
         ttk.Button(buttons, text="Lưu", style="Primary.TButton", command=self.save).pack(side="left")
         self.bind("<Escape>", lambda _e: self.destroy())
@@ -2345,7 +2527,7 @@ class SettingsDialog(tk.Toplevel):
             messagebox.showerror("Cài đặt", str(exc), parent=self)
             return
         values["SMTP_PASS"] = self.vars["SMTP_PASS"].get()  # giữ nguyên khoảng trắng nếu có
-        values.update(SHEET_ID=sheet_id, SHEET_GID=gid)
+        values.update(SHEET_ID=sheet_id, SHEET_GID=gid, SAVE_SENT="1" if self.save_sent_var.get() else "0")
         self.destroy()
         self.app.apply_settings(values)
 

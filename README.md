@@ -75,6 +75,11 @@ Vì vậy chỉ phải gửi file .exe cho mỗi người **một lần**; các 
 - Sheet phải bật chia sẻ "Bất kỳ ai có đường liên kết đều xem được" thì tool mới đọc được.
 - Tool nhớ địa chỉ đã gửi trong `data/sent-log.json` để không gửi trùng. Khi làm đợt mail mới, bấm **Xoá lịch sử đã gửi**.
 - Dòng có cột `Status` ghi `Sent` / `Đã gửi` sẽ được bỏ qua. Tool không tự ghi ngược vào sheet.
+- **Lưu vào thư mục Đã gửi:** sau mỗi mail gửi thành công, tool đăng nhập hộp thư (IMAP, cùng tài khoản và
+  mật khẩu) rồi chép mail đó vào thư mục «Đã gửi», nên mở Outlook hay webmail vẫn thấy đủ mail đã gửi.
+  Bật/tắt trong **Cài đặt**. Bấm **Kiểm tra kết nối** để xem tool sẽ lưu vào thư mục nào.
+  Nếu không lưu được (hộp thư đầy, không tìm thấy thư mục…), mail vẫn được gửi bình thường và nhật ký ghi rõ lý do.
+  Khi tool không tự nhận ra thư mục, ghi tên vào dòng `SENT_FOLDER=` trong file `.env`.
 - Dòng thiếu email, email sai định dạng, thiếu tên công ty hoặc trùng email sẽ bị bỏ qua và ghi rõ lý do.
 - Nếu 5 mail liên tiếp bị lỗi hoặc máy chủ từ chối đăng nhập, tool tự dừng.
 - Mật khẩu nằm trong file `.env` cạnh chương trình — đừng gửi file này cho người khác.
