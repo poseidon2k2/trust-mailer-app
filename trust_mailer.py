@@ -58,8 +58,8 @@ BANNER_REF = "@banner"                      # tên ảnh đặc biệt trỏ t�
 IMAGES_DIR = DATA_DIR / "images"            # nơi lưu các ảnh người dùng chèn vào nội dung
 IMAGE_TYPES = {".jpg": "jpeg", ".jpeg": "jpeg", ".png": "png", ".gif": "gif"}
 MAIL_IMAGE_WIDTH = 650                      # bề rộng hiển thị tối đa của ảnh trong mail
+MIN_IMAGE_WIDTH = 16                        # bề rộng nhỏ nhất khi kéo thu ảnh
 MAX_STORED_WIDTH = 1300                     # ảnh rộng hơn mức này được thu nhỏ khi chèn
-EDITOR_IMAGE_WIDTH = 360                    # bề rộng ảnh hiển thị trong trình soạn thảo
 
 CONFIG_DEFAULTS = {
     "SMTP_HOST": "pro02.emailserver.vn",
@@ -347,7 +347,10 @@ def normalize_doc(doc):
         if not isinstance(item, dict):
             continue
         if isinstance(item.get("image"), str) and item["image"]:
-            clean.append({"image": item["image"]})
+            image = {"image": item["image"]}
+            if isinstance(item.get("w"), (int, float)) and item["w"] > 0:
+                image["w"] = clamp_width(item["w"])      # bề rộng người dùng đã kéo chỉnh
+            clean.append(image)
         elif isinstance(item.get("text"), str) and item["text"]:
             piece = {"text": item["text"]}
             for flag in "biu":
@@ -385,14 +388,60 @@ def resolve_image(ref):
     return IMAGES_DIR / Path(str(ref)).name     # chỉ lấy tên file, không cho trỏ ra ngoài thư mục
 
 
+def purge_image_variants():
+    """Xoá các bản thu nhỏ tạo cho lần gửi trước; cần thì chúng được tạo lại."""
+    try:
+        for path in IMAGES_DIR.iterdir():
+            if re.fullmatch(r"[0-9a-f]{12}-w\d+\.(png|jpg)", path.name):
+                path.unlink()
+    except OSError:
+        pass
+
+
+def clamp_width(value):
+    return max(MIN_IMAGE_WIDTH, min(MAIL_IMAGE_WIDTH, int(round(value))))
+
+
+def image_width(item):
+    """Bề rộng hiển thị của ảnh trong mail: số người dùng đã chỉnh, hoặc cỡ gốc (tối đa 650px)."""
+    if item.get("w"):
+        return clamp_width(item["w"])
+    return clamp_width(image_size(resolve_image(item["image"]))[0] or MAIL_IMAGE_WIDTH)
+
+
 def doc_images(doc):
-    """Tên các ảnh đang dùng (mỗi ảnh một lần, bỏ ảnh đã mất file), theo thứ tự xuất hiện."""
-    refs = []
+    """Các cặp (tên ảnh, bề rộng) đang dùng, mỗi cặp một lần, bỏ ảnh đã mất file, theo thứ tự xuất hiện."""
+    found = []
     for item in doc:
         ref = item.get("image")
-        if ref and ref not in refs and resolve_image(ref).is_file():
-            refs.append(ref)
-    return refs
+        if ref and resolve_image(ref).is_file():
+            key = (ref, image_width(item))
+            if key not in found:
+                found.append(key)
+    return found
+
+
+def image_for_mail(ref, width):
+    """File thực sự đi kèm mail cho ảnh hiển thị ở bề rộng `width`.
+
+    Ảnh gốc lớn hơn nhiều so với cỡ hiển thị thì dùng một bản thu nhỏ (gấp đôi bề rộng
+    hiển thị để vẫn nét trên màn hình mật độ cao), cho mail nhẹ hơn.
+    """
+    path = resolve_image(ref)
+    ext = path.suffix.lower()
+    target = width * 2
+    data = _read_image_bytes(str(path))
+    if ext == ".gif" or image_size(data)[0] <= target * 1.25 or image_engine() == "none":
+        return path
+    variant = IMAGES_DIR / ("%s-w%d%s" % (hashlib.sha1(data).hexdigest()[:12], target,
+                                          ".png" if ext == ".png" else ".jpg"))
+    if not variant.exists():
+        smaller = _resize_image(data, ext, target)
+        if not smaller or len(smaller[0]) >= len(data):
+            return path
+        IMAGES_DIR.mkdir(parents=True, exist_ok=True)
+        variant.write_bytes(smaller[0])
+    return variant
 
 
 def doc_text(doc, row=None):
@@ -446,15 +495,18 @@ def image_engine():
     return "none"
 
 
-def _resize_image(data, ext, max_width, as_png=False):
-    """Thu ảnh về bề rộng tối đa `max_width`. Trả về (bytes, đuôi file) hoặc None nếu không làm được."""
+def _resize_image(data, ext, max_width, as_png=False, exact=False):
+    """Thu ảnh về bề rộng tối đa `max_width` (exact=True: đúng bằng bề rộng đó, kể cả phóng to).
+
+    Trả về (bytes, đuôi file) hoặc None nếu không làm được.
+    """
     engine = image_engine()
     if engine == "pillow":
         try:
             from PIL import Image, ImageOps
             with Image.open(io.BytesIO(data)) as im:
                 im = ImageOps.exif_transpose(im)
-                if im.width > max_width:
+                if im.width > max_width or exact:
                     im = im.resize((max_width, max(1, round(im.height * max_width / im.width))),
                                    Image.LANCZOS)
                 out = io.BytesIO()
@@ -473,7 +525,7 @@ def _resize_image(data, ext, max_width, as_png=False):
             cmd = ["/usr/bin/sips"]
             if as_png:
                 cmd += ["-s", "format", "png"]
-            if image_size(data)[0] > max_width:
+            if exact or image_size(data)[0] > max_width:
                 cmd += ["--resampleWidth", str(max_width)]
             if len(cmd) == 1:
                 return data, ext
@@ -483,10 +535,12 @@ def _resize_image(data, ext, max_width, as_png=False):
     return None
 
 
-def thumbnail_png(path, max_width):
-    """Ảnh thu nhỏ dạng PNG để hiện trong trình soạn thảo (tkinter không tự đọc được JPEG)."""
+def thumbnail_png(path, width, exact=False):
+    """Ảnh dạng PNG để hiện trong trình soạn thảo (tkinter không tự đọc được JPEG)."""
     data = _read_image_bytes(str(path))
-    result = _resize_image(data, Path(path).suffix.lower(), max_width, as_png=True) if data else None
+    if not data:
+        return None
+    result = _resize_image(data, Path(path).suffix.lower(), width, as_png=True, exact=exact)
     return result[0] if result else None
 
 
@@ -516,16 +570,18 @@ def import_image(source):
 
 
 def render_html(doc, row, src_for):
-    """HTML của nội dung mail; src_for(tên ảnh) trả về địa chỉ ảnh (cid: khi gửi, file: khi xem trước)."""
+    """HTML của nội dung mail.
+
+    src_for(tên ảnh, bề rộng) trả về địa chỉ ảnh: cid: khi gửi, file: khi xem trước.
+    """
     parts = []
     for item in doc:
         ref = item.get("image")
         if ref:
-            path = resolve_image(ref)
-            if path.is_file():
-                width = min(image_size(path)[0] or MAIL_IMAGE_WIDTH, MAIL_IMAGE_WIDTH)
+            if resolve_image(ref).is_file():
+                width = image_width(item)
                 parts.append('<img src="%s" width="%d" alt="" style="max-width:100%%;height:auto;'
-                             'border:0;vertical-align:middle">' % (src_for(ref), width))
+                             'border:0;vertical-align:middle">' % (src_for(ref, width), width))
             continue
         chunk = text_to_html(fill(item.get("text", ""), row))
         if item.get("b"):
@@ -545,9 +601,9 @@ def render_subject(tpl, row):
 
 def build_message(cfg, tpl, row):
     doc = tpl["doc"]
-    refs = doc_images(doc)
-    cids = {ref: "img%d@trust-mailer" % (n + 1) for n, ref in enumerate(refs)}
-    html = render_html(doc, row, lambda ref: "cid:" + cids[ref])
+    images = doc_images(doc)
+    cids = {key: "img%d@trust-mailer" % (n + 1) for n, key in enumerate(images)}
+    html = render_html(doc, row, lambda ref, width: "cid:" + cids[(ref, width)])
     msg = EmailMessage()
     msg["From"] = formataddr((cfg["FROM_NAME"], cfg["FROM_EMAIL"]))
     msg["To"] = ", ".join(row["emails"])
@@ -557,19 +613,19 @@ def build_message(cfg, tpl, row):
     msg.set_content(doc_text(doc, row) or " ", cte="quoted-printable")
     msg.add_alternative(html, subtype="html", cte="quoted-printable")
     html_part = msg.get_payload()[1]
-    for n, ref in enumerate(refs):
-        path = resolve_image(ref)
+    for n, (ref, width) in enumerate(images):
+        path = image_for_mail(ref, width)
         ext = path.suffix.lower()
-        name = "trust-logistics-network.jpg" if ref == BANNER_REF else "image-%d%s" % (n + 1, ext)
+        name = "trust-logistics-network%s" % ext if ref == BANNER_REF else "image-%d%s" % (n + 1, ext)
         html_part.add_related(
             path.read_bytes(), maintype="image", subtype=IMAGE_TYPES.get(ext, "jpeg"),
-            cid="<%s>" % cids[ref], filename=name, disposition="inline")
+            cid="<%s>" % cids[(ref, width)], filename=name, disposition="inline")
     return msg
 
 
 def write_preview(tpl, row):
     subject = render_subject(tpl, row)
-    html = render_html(tpl["doc"], row, lambda ref: resolve_image(ref).as_uri())
+    html = render_html(tpl["doc"], row, lambda ref, width: image_for_mail(ref, width).as_uri())
     page = (
         '<!doctype html><html lang="vi"><meta charset="utf-8"><title>Xem trước mail</title>'
         '<body style="margin:0;background:#eef1f6;font-family:Arial,Helvetica,sans-serif">'
@@ -887,6 +943,224 @@ def clock(ts):
     return time.strftime("%H:%M:%S", time.localtime(ts))
 
 
+class EditorImage(tk.Canvas):
+    """Một ảnh nằm trong ô soạn: bấm để chọn, kéo các nút vuông để đổi kích thước (giữ tỉ lệ).
+
+    Bề rộng được tính theo điểm ảnh trong mail (tối đa 650); ô soạn vẽ theo tỉ lệ
+    app.editor_scale để ảnh rộng 650px vừa khít bề ngang ô soạn.
+    """
+
+    GRIP = 4        # nửa cạnh của nút kéo
+    CURSORS = {"nw": "top_left_corner", "se": "bottom_right_corner", "ne": "top_right_corner",
+               "sw": "bottom_left_corner", "n": "sb_v_double_arrow", "s": "sb_v_double_arrow",
+               "e": "sb_h_double_arrow", "w": "sb_h_double_arrow"}
+
+    def __init__(self, app, ref, width=None):
+        super().__init__(app.body_text, highlightthickness=0, bd=0, bg="#ffffff", takefocus=False,
+                         cursor="arrow")
+        self.app, self.ref, self.path = app, ref, resolve_image(ref)
+        natural_w, natural_h = image_size(self.path)
+        self.natural = (natural_w or 300, natural_h or 120)
+        self.custom_width = clamp_width(width) if width else None     # None = cỡ gốc
+        self.selected = False
+        self.drag = None            # (nút đang kéo, x gốc, y gốc, bề rộng lúc bắt đầu)
+        self.preview_width = None   # bề rộng (trong mail) đang hiện khi kéo
+        self.size = (0, 0)
+        self.photo = None
+        self._pil = None            # ảnh nền của Pillow để vẽ lại nhanh khi kéo; False nếu không có
+        self.bind("<Button-1>", self._press)
+        self.bind("<B1-Motion>", self._motion)
+        self.bind("<ButtonRelease-1>", self._release)
+        self.bind("<Motion>", self._hover)
+        self.bind("<Delete>", lambda _e: self.remove())
+        self.bind("<BackSpace>", lambda _e: self.remove())
+        self.bind("<Escape>", lambda _e: app.select_image(None))
+        for sequence in ("<Button-2>", "<Button-3>", "<Control-Button-1>"):
+            self.bind(sequence, self._menu)
+        for sequence in ("<MouseWheel>", "<TouchpadScroll>"):       # cuộn chuột trên ảnh vẫn cuộn ô soạn
+            try:
+                self.bind(sequence, lambda e, s=sequence: self._forward_scroll(s, e))
+            except tk.TclError:
+                pass
+        self.render()
+
+    # ---- kích thước
+    @property
+    def mail_width(self):
+        return self.custom_width or clamp_width(self.natural[0])
+
+    def display_size(self, mail_width):
+        width = max(6, round(mail_width * self.app.editor_scale))
+        return width, max(4, round(width * self.natural[1] / self.natural[0]))
+
+    def set_width(self, mail_width):
+        """Đặt bề rộng trong mail (None = về cỡ gốc) rồi vẽ lại và lưu."""
+        self.custom_width = clamp_width(mail_width) if mail_width else None
+        self.preview_width = None
+        self.render()
+        self.app._queue_save()
+
+    def remove(self):
+        self.app.body_text.delete(str(self))        # xoá khỏi ô soạn cũng huỷ luôn ô ảnh này
+        self.app._queue_save()
+        return "break"
+
+    # ---- vẽ
+    def _make_photo(self, width, height, fast=False):
+        if self._pil is None:
+            self._pil = False
+            if image_engine() == "pillow":
+                try:
+                    from PIL import Image, ImageOps
+                    with Image.open(self.path) as im:
+                        im = ImageOps.exif_transpose(im)
+                        im.thumbnail((MAIL_IMAGE_WIDTH, MAIL_IMAGE_WIDTH * 4))
+                        self._pil = im.convert("RGBA" if "A" in im.getbands() or im.mode == "P" else "RGB")
+                except Exception:
+                    self._pil = False
+        if self._pil:
+            from PIL import Image
+            scaled = self._pil.resize((width, height), Image.BILINEAR if fast else Image.LANCZOS)
+            out = io.BytesIO()
+            scaled.save(out, "PNG", compress_level=1)
+            return tk.PhotoImage(master=self, data=base64.b64encode(out.getvalue()))
+        if fast:
+            return None             # không có Pillow: khi đang kéo chỉ vẽ khung, thả ra mới vẽ lại ảnh
+        png = thumbnail_png(self.path, width, exact=True)
+        if png:
+            return tk.PhotoImage(master=self, data=base64.b64encode(png))
+        if self.path.suffix.lower() in (".png", ".gif"):     # không có công cụ đổi cỡ: vẽ gần đúng
+            try:
+                photo = tk.PhotoImage(master=self, file=str(self.path))
+                factor = max(1, round(photo.width() / width))
+                return photo.subsample(factor) if factor > 1 else photo
+            except tk.TclError:
+                pass
+        return None
+
+    def render(self):
+        self._show(self.mail_width)
+
+    def _show(self, mail_width, fast=False):
+        width, height = self.display_size(mail_width)
+        photo = self._make_photo(width, height, fast)
+        if photo is not None or not fast:
+            self.photo = photo
+            self.delete("picture")
+            if photo is None:
+                self.create_rectangle(0, 0, width, height, fill="#c9d2df", outline="", tags="picture")
+            else:
+                self.create_image(0, 0, image=photo, anchor="nw", tags="picture")
+        self.size = (width, height)
+        self.configure(width=width, height=height)
+        self._draw_selection(mail_width if fast else None)
+
+    def _grips(self):
+        width, height = self.size
+        g = self.GRIP
+        xs = {"w": g, "": width // 2, "e": width - 1 - g}
+        ys = {"n": g, "": height // 2, "s": height - 1 - g}
+        grips = {v + h: (xs[h], ys[v]) for v in ys for h in xs if v + h}
+        room = g * 6                # ảnh quá nhỏ thì bớt nút cho khỏi chồng lên nhau
+        if min(width, height) < room:
+            return {"se": grips["se"]}
+        return {name: at for name, at in grips.items()      # nút giữa cạnh chỉ hiện khi cạnh đủ dài
+                if len(name) == 2 or (width if name in "ns" else height) >= room * 2}
+
+    def _draw_selection(self, label_width=None):
+        self.delete("selection")
+        if not self.selected:
+            return
+        width, height = self.size
+        g = self.GRIP
+        self.create_rectangle(0, 0, width - 1, height - 1, outline="#ffffff", tags="selection")
+        self.create_rectangle(0, 0, width - 1, height - 1, outline="#444b57", dash=(3, 3), tags="selection")
+        for x, y in self._grips().values():
+            self.create_rectangle(x - g, y - g, x + g, y + g, fill="#6b7280", outline="#ffffff",
+                                  tags="selection")
+        if label_width:
+            text = self.create_text(g * 2 + 6, g * 2 + 4, anchor="nw", text="%d px" % label_width,
+                                    fill="#ffffff", font=self.app.font_small, tags="selection")
+            box = self.create_rectangle(self.bbox(text), fill="#152033", outline="#152033", tags="selection")
+            self.tag_lower(box, text)
+
+    def set_selected(self, selected):
+        if selected != self.selected:
+            self.selected = selected
+            self._draw_selection()
+
+    # ---- chuột
+    def _grip_at(self, x, y):
+        if not self.selected:
+            return None
+        reach = self.GRIP + 3
+        near = [(max(abs(x - gx), abs(y - gy)), name) for name, (gx, gy) in self._grips().items()
+                if abs(x - gx) <= reach and abs(y - gy) <= reach]
+        return min(near)[1] if near else None
+
+    def _hover(self, event):
+        if self.drag:
+            return
+        try:
+            self.configure(cursor=self.CURSORS.get(self._grip_at(event.x, event.y), "arrow"))
+        except tk.TclError:
+            self.configure(cursor="arrow")
+
+    def _press(self, event):
+        grip = self._grip_at(event.x, event.y)
+        self.app.select_image(self)
+        self.focus_set()
+        if grip:
+            self.drag = (grip, event.x_root, event.y_root, self.size[0])
+        return "break"
+
+    def _motion(self, event):
+        if not self.drag:
+            return "break"
+        grip, x0, y0, start_width = self.drag
+        dx, dy = event.x_root - x0, event.y_root - y0
+        aspect = self.natural[0] / self.natural[1]
+        if "e" in grip:
+            delta = dx
+        elif "w" in grip:
+            delta = -dx
+        elif grip == "s":
+            delta = dy * aspect
+        else:
+            delta = -dy * aspect
+        width = clamp_width((start_width + delta) / self.app.editor_scale)
+        if width != self.preview_width:
+            self.preview_width = width
+            self._show(width, fast=True)
+        return "break"
+
+    def _release(self, _event):
+        if self.drag:
+            self.drag = None
+            if self.preview_width:
+                self.set_width(self.preview_width)
+        return "break"
+
+    def _menu(self, event):
+        self.app.select_image(self)
+        menu = tk.Menu(self, tearoff=0)
+        menu.add_command(label="Về cỡ gốc (%d px)" % clamp_width(self.natural[0]),
+                         command=lambda: self.set_width(None))
+        menu.add_command(label="Rộng hết khung mail (%d px)" % MAIL_IMAGE_WIDTH,
+                         command=lambda: self.set_width(MAIL_IMAGE_WIDTH))
+        menu.add_separator()
+        menu.add_command(label="Xoá ảnh", command=self.remove)
+        menu.tk_popup(event.x_root, event.y_root)
+        return "break"
+
+    def _forward_scroll(self, sequence, event):
+        try:
+            self.app.body_text.event_generate(sequence, delta=event.delta)
+        except tk.TclError:
+            pass
+        return "break"
+
+
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
@@ -900,6 +1174,7 @@ class App(tk.Tk):
         self.cfg = load_config()
         self.sent_log = read_json(LOG_FILE, {})
         self.template = load_template()
+        purge_image_variants()
         self.rows = []
         self.job = None            # SendJob đang chạy
         self.job_info = None       # số liệu hiển thị của lượt gần nhất
@@ -907,6 +1182,8 @@ class App(tk.Tk):
         self.busy = 0              # số tác vụ nền (tải sheet, kiểm tra, gửi thử)
         self.save_after = None
         self.updating = False      # đang tải bản mới
+        self.editor_scale = 0.75   # tỉ lệ vẽ ảnh trong ô soạn so với khung mail 650px
+        self.scale_after = None
 
         self._style()
         self._build()
@@ -1046,15 +1323,17 @@ class App(tk.Tk):
         self.body_text.tag_raise("bi")
         self.body_text.tag_raise("sel")
         self.body_text.bind("<<Modified>>", self._on_body_modified)
+        self.body_text.bind("<Button-1>", lambda _e: self.select_image(None), add="+")
+        self.body_text.bind("<Configure>", self._on_editor_resize, add="+")
         modifier = "Command" if sys.platform == "darwin" else "Control"
         for key, flag in (("b", "b"), ("i", "i"), ("u", "u")):
             self.body_text.bind("<%s-%s>" % (modifier, key), lambda _e, f=flag: self.toggle_format(f) or "break")
-        self.editor_images = {}     # tên ảnh trong ô soạn -> (tên ảnh lưu trong doc, PhotoImage)
+        self.editor_images = {}     # tên ô ảnh trong ô soạn -> EditorImage
 
         ttk.Label(left, style="Hint.TLabel", wraplength=480, justify="left", text=(
             "{{Company}} sẽ được thay bằng tên công ty của từng dòng trong sheet. "
-            "Bôi đen chữ rồi bấm B / I / U để định dạng. Đặt con trỏ vào chỗ cần rồi bấm «Chèn ảnh…»; "
-            "xoá ảnh bằng phím Backspace như xoá một ký tự."
+            "Bôi đen chữ rồi bấm B / I / U để định dạng. Đặt con trỏ vào chỗ cần rồi bấm «Chèn ảnh…». "
+            "Bấm vào ảnh rồi kéo các nút vuông để đổi kích thước; bấm chuột phải vào ảnh để về cỡ gốc hoặc xoá."
         )).grid(row=4, column=0, sticky="w")
         self.images_label = ttk.Label(left, style="Hint.TLabel")
         self.images_label.grid(row=5, column=0, sticky="w", pady=(2, 0))
@@ -1206,7 +1485,7 @@ class App(tk.Tk):
     def get_doc(self):
         """Đọc ô soạn thành doc: các đoạn chữ kèm định dạng và ảnh, theo đúng thứ tự."""
         doc, active = [], set()
-        for kind, value, _index in self.body_text.dump("1.0", "end-1c", text=True, tag=True, image=True):
+        for kind, value, _index in self.body_text.dump("1.0", "end-1c", text=True, tag=True, window=True):
             if kind == "tagon":
                 active.add(value)
             elif kind == "tagoff":
@@ -1217,8 +1496,12 @@ class App(tk.Tk):
                     if flag in active:
                         piece[flag] = True
                 doc.append(piece)
-            elif kind == "image" and value in self.editor_images:
-                doc.append({"image": self.editor_images[value][0]})
+            elif kind == "window" and value in self.editor_images:
+                widget = self.editor_images[value]
+                image = {"image": widget.ref}
+                if widget.custom_width:
+                    image["w"] = widget.custom_width
+                doc.append(image)
         return normalize_doc(doc)
 
     def set_doc(self, doc):
@@ -1227,42 +1510,55 @@ class App(tk.Tk):
         self.editor_images.clear()
         for item in doc:
             if "image" in item:
-                self._embed_image("end-1c", item["image"])
+                self._embed_image("end-1c", item["image"], item.get("w"))
             else:
                 text.insert("end-1c", item["text"], tuple(f for f in "biu" if item.get(f)))
         self._sync_bold_italic()
         text.edit_reset()
         text.edit_modified(False)
 
-    def _photo_for(self, path):
-        """Ảnh thu nhỏ để hiện trong ô soạn; nếu không chuyển được thì hiện một ô xám giữ chỗ."""
-        png = thumbnail_png(path, EDITOR_IMAGE_WIDTH)
-        if png:
-            return tk.PhotoImage(master=self, data=base64.b64encode(png))
-        if path.suffix.lower() in (".png", ".gif"):
-            try:
-                photo = tk.PhotoImage(master=self, file=str(path))
-                factor = -(-photo.width() // EDITOR_IMAGE_WIDTH)     # chia làm tròn lên
-                return photo.subsample(factor) if factor > 1 else photo
-            except tk.TclError:
-                pass
-        photo = tk.PhotoImage(master=self, width=220, height=70)
-        photo.put("#c9d2df", to=(0, 0, 220, 70))
-        return photo
+    def _embed_image(self, index, ref, width=None):
+        """Đặt một ảnh vào ô soạn tại `index`. Trả về ô ảnh (EditorImage) hoặc None nếu mất file."""
+        if not resolve_image(ref).is_file():
+            return None
+        widget = EditorImage(self, ref, width)
+        self.body_text.window_create(index, window=widget, padx=2, pady=3)
+        self.editor_images[str(widget)] = widget
+        return widget
 
-    def _embed_image(self, index, ref):
-        path = resolve_image(ref)
-        if not path.is_file():
-            return False
-        photo = self._photo_for(path)
-        name = self.body_text.image_create(index, image=photo, padx=2, pady=3)
-        self.editor_images[name] = (ref, photo)
-        return True
+    def live_images(self):
+        """Các ô ảnh còn nằm trong ô soạn (ảnh bị xoá thì ô của nó đã bị huỷ)."""
+        for name in [n for n, w in self.editor_images.items() if not w.winfo_exists()]:
+            del self.editor_images[name]
+        return list(self.editor_images.values())
+
+    def select_image(self, widget):
+        """Chọn một ảnh (hiện khung và nút kéo); widget=None là bỏ chọn tất cả."""
+        for image in self.live_images():
+            image.set_selected(image is widget)
+
+    def _on_editor_resize(self, _event=None):
+        if self.scale_after:
+            self.after_cancel(self.scale_after)
+        self.scale_after = self.after(150, self._apply_editor_scale)
+
+    def _apply_editor_scale(self):
+        """Ô soạn tượng trưng cho khung mail rộng 650px: ảnh được vẽ theo đúng tỉ lệ đó."""
+        self.scale_after = None
+        width = self.body_text.winfo_width()
+        if width < 80:
+            return
+        scale = max(0.3, min(1.0, (width - 44) / MAIL_IMAGE_WIDTH))
+        if abs(scale - self.editor_scale) >= 0.02:
+            self.editor_scale = scale
+            for image in self.live_images():
+                image.render()
 
     def insert_image_file(self, path, index="insert"):
         """Chèn ảnh từ file vào vị trí `index` (mặc định là chỗ con trỏ)."""
         ref = import_image(path)
-        self._embed_image(index, ref)
+        widget = self._embed_image(index, ref)
+        self.select_image(widget)
         self._queue_save()
         return ref
 
@@ -1316,15 +1612,15 @@ class App(tk.Tk):
                     text.tag_add("bi", start, end)
 
     def _render_images_info(self, doc):
-        refs = doc_images(doc)
-        if not refs:
+        images = doc_images(doc)
+        if not images:
             self.images_label.configure(text="Chưa có ảnh nào trong nội dung.", foreground=MUTED)
             return
-        total = sum(resolve_image(ref).stat().st_size for ref in refs)
+        total = sum(image_for_mail(ref, width).stat().st_size for ref, width in images)
         heavy = total > 1500 * 1024
         note = " — khá nặng, nên dùng ảnh nhỏ hơn" if heavy else ""
         self.images_label.configure(
-            text="Ảnh trong mỗi mail: %d ảnh, %d KB%s" % (len(refs), round(total / 1024), note),
+            text="Ảnh trong mỗi mail: %d ảnh, %d KB%s" % (len(images), round(total / 1024), note),
             foreground="#b3261e" if heavy else MUTED)
 
     def _on_body_modified(self, _event=None):
@@ -1801,8 +2097,32 @@ def self_test(report_path):
         row = app.sample_row()
         app.set_doc(default_template()["doc"])
         assert BANNER_FILE.exists(), "thiếu hình banner"
-        assert len(app.editor_images) == 1, "banner không hiện trong trình soạn thảo"
-        assert thumbnail_png(BANNER_FILE, EDITOR_IMAGE_WIDTH), "không tạo được ảnh thu nhỏ"
+        images = app.live_images()
+        assert len(images) == 1, "banner không hiện trong trình soạn thảo"
+        assert images[0].photo is not None, "không vẽ được ảnh trong trình soạn thảo"
+        image = images[0]                # kéo nút góc dưới-phải vào trong 60px: ảnh nhỏ lại
+        app.select_image(image)
+
+        def mouse(x, y):
+            event = tk.Event()
+            event.x = event.x_root = x
+            event.y = event.y_root = y
+            return event
+
+        start = image.size[0]
+        gx, gy = image._grips()["se"]
+        image._press(mouse(gx, gy))
+        image._motion(mouse(gx - 60, gy - 60))
+        assert image.size[0] == round(image.preview_width * app.editor_scale) < start, image.size
+        if image_engine() == "pillow":
+            assert image.photo.width() == image.size[0], "ảnh không co theo khi đang kéo"
+        image._release(mouse(gx - 60, gy - 60))
+        wanted = clamp_width((start - 60) / app.editor_scale)
+        assert image.custom_width == wanted and image.photo is not None, image.custom_width
+        assert image.photo.width() == image.size[0], (image.photo.width(), image.size)
+        assert 'width="%d"' % wanted in render_html(app.get_doc(), row, lambda ref, width: ref)
+        assert image_size(image_for_mail(BANNER_REF, 120))[0] in (240, 649), "bản thu nhỏ đi kèm mail sai cỡ"
+        image.set_width(None)
         msg = build_message(app.cfg, app.current_template(), row)
         parts = [part.get_content_type() for part in msg.walk()]
         assert "image/jpeg" in parts and "text/html" in parts, parts

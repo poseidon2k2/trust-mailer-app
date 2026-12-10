@@ -51,8 +51,13 @@ Vì vậy chỉ phải gửi file .exe cho mỗi người **một lần**; các 
 2. Soạn tiêu đề và nội dung trong trình soạn thảo:
    - `{{Company}}` được thay bằng tên công ty của từng dòng (có nút **Chèn {{Company}}**).
    - Bôi đen chữ rồi bấm **B** / **I** / **U** (hoặc Ctrl+B / I / U) để in đậm, nghiêng, gạch chân.
-   - Đặt con trỏ vào chỗ muốn có ảnh rồi bấm **Chèn ảnh…** (JPG, PNG, GIF). Xoá ảnh bằng Backspace.
-   - Ảnh rộng hơn 1300px được tự thu nhỏ khi chèn; trong mail ảnh hiển thị rộng tối đa 650px.
+   - Đặt con trỏ vào chỗ muốn có ảnh rồi bấm **Chèn ảnh…** (JPG, PNG, GIF).
+   - **Đổi kích thước ảnh:** bấm vào ảnh để hiện khung chọn, rồi kéo các nút vuông ở góc/cạnh (ảnh luôn giữ
+     đúng tỉ lệ; lúc kéo có hiện bề rộng tính bằng px). Mail gửi đi dùng đúng kích thước này.
+   - Bấm chuột phải vào ảnh để **về cỡ gốc**, **rộng hết khung mail** hoặc **xoá ảnh**. Khi ảnh đang được chọn,
+     phím Delete/Backspace cũng xoá ảnh.
+   - Ô soạn tượng trưng cho khung mail rộng 650px: ảnh rộng hết ô soạn tức là rộng hết khung mail (tối đa 650px).
+     Ảnh rộng hơn 1300px được tự thu nhỏ khi chèn.
 3. Bấm **Xem trước mail** (mở trong trình duyệt), sau đó **Gửi thử** tới email của bạn để kiểm tra.
 4. Bấm **Bắt đầu gửi** và theo dõi tiến trình. Có thể bấm **Dừng** bất cứ lúc nào; lần sau tool gửi tiếp những địa chỉ chưa gửi.
 
@@ -66,4 +71,5 @@ Vì vậy chỉ phải gửi file .exe cho mỗi người **một lần**; các 
 - Mật khẩu nằm trong file `.env` cạnh chương trình — đừng gửi file này cho người khác.
 - Ảnh chèn vào nội dung được chép vào `data/images`, nên xoá hay di chuyển file gốc cũng không sao.
 - Mỗi ảnh đều đi kèm trong từng mail; dòng dưới ô soạn cho biết tổng dung lượng ảnh của mỗi mail.
+  Ảnh được kéo nhỏ lại thì bản đi kèm mail cũng được thu nhỏ theo, nên mail nhẹ hơn.
 - Mail gửi qua SMTP không tự xuất hiện trong thư mục "Đã gửi" của webmail.
