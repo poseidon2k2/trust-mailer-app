@@ -1,0 +1,1483 @@
+#!/usr/bin/env python3
+"""Trust Mailer — gửi mail hàng loạt từ danh sách Google Sheet (giao diện tkinter).
+
+Chạy:  python3 trust_mailer.py
+Chỉ dùng thư viện có sẵn của Python, không cần cài thêm gì.
+"""
+
+import csv
+import hashlib
+import io
+import json
+import os
+import queue
+import random
+import re
+import smtplib
+import socket
+import ssl
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+import webbrowser
+from email.message import EmailMessage
+from email.utils import formataddr, formatdate, make_msgid
+from pathlib import Path
+
+APP_VERSION = "1.0.0"   # workflow build tự thay bằng 1.0.<số lượt build>
+UPDATE_REPO = ""        # repo GitHub công khai chứa các bản phát hành, dạng "chủ/tên-repo"
+UPDATE_ASSET = "TrustMailer.exe"
+IS_WINDOWS_EXE = bool(getattr(sys, "frozen", False)) and sys.platform == "win32"
+
+if getattr(sys, "frozen", False):
+    # Chạy dạng file .exe (PyInstaller): cấu hình và dữ liệu nằm cạnh file .exe,
+    # còn tài nguyên đóng gói sẵn nằm trong thư mục tạm của PyInstaller.
+    ROOT = Path(sys.executable).resolve().parent
+    BUNDLE_DIR = Path(getattr(sys, "_MEIPASS", ROOT))
+else:
+    ROOT = Path(__file__).resolve().parent
+    BUNDLE_DIR = ROOT
+
+DATA_DIR = Path(os.environ.get("DATA_DIR") or ROOT / "data")
+ENV_FILE = ROOT / ".env"
+LOG_FILE = DATA_DIR / "sent-log.json"
+TEMPLATE_FILE = DATA_DIR / "template.json"
+PREVIEW_FILE = DATA_DIR / "preview.html"
+# Hình đặt cạnh chương trình (assets/banner.jpg) được ưu tiên hơn hình đóng gói sẵn.
+BANNER_FILE = ROOT / "assets" / "banner.jpg"
+if not BANNER_FILE.exists():
+    BANNER_FILE = BUNDLE_DIR / "assets" / "banner.jpg"
+BANNER_CID = "banner@trust-mailer"
+
+CONFIG_DEFAULTS = {
+    "SMTP_HOST": "pro02.emailserver.vn",
+    "SMTP_PORT": "465",
+    "SMTP_USER": "info@trustnetwork.vn",
+    "SMTP_PASS": "",
+    "FROM_NAME": "Trust Logistics Network",
+    "FROM_EMAIL": "info@trustnetwork.vn",
+    "SHEET_ID": "",   # mỗi máy dán link Google Sheet trong «Cài đặt»; không ghi sẵn vào mã công khai
+    "SHEET_GID": "0",
+    "LOCAL_CSV": "",
+}
+
+DEFAULT_TEMPLATE = {
+    "subject": "Join Trust Logistics Network – More Connections, Bigger Opportunities",
+    "body": """Greetings to {{Company}},
+
+Are you looking to expand your international business network, connect with reliable logistics partners, and unlock new business opportunities worldwide?
+Join Trust Logistics Network and become part of a growing community of logistics professionals across 20+ countries worldwide.
+
+**Why Join Trust?**
+• 🌍 Global Connections: Build relationships with logistics partners and members across 20+ countries.
+• 🤝 Trusted Network: Connect with members who belong to at least 1–2 established and reputable international networks.
+• 🌐 Experienced Community: Build long-term partnerships with members who have been part of Trust for 1–3 years.
+
+**Join Trust as a Basic Member for just:**
+• Basic Membership: USD 200/First Year
+• Includes financial protection coverage of up to USD 1,000 per year.
+
+Don't miss the opportunity to grow your business through stronger international connections.
+We welcome you visit our website at: https://trustnetwork.vn/
+Join Trust today and take your business further!
+
+Best regards,
+**Ms. Sunny – Business Development Officer**
+**TRUST LOGISTICS NETWORK**
+Head office: 55/1 Ho Van Hue Street, Duc Nhuan Ward, Ho Chi Minh City, Vietnam
+Branch: 39 Nguyen Quy Duc Street, Binh Trung Ward, HCM City
+Hai Phong Branch: Room 416, 441 Da Nang Street, Dong Hai Ward, Hai Phong City
+Da Nang R.O.: 10th Floor, ACB Building, 218 Bach Dang Street, Hai Chau Ward, Da Nang City
+Tel : (+84-28) 62813317
+Mobile phone: +84 974 881 705
+Email: info@trustnetwork.vn
+https://trustnetwork.vn/""",
+    "attachBanner": True,
+}
+
+STATUS_LABEL = {
+    "pending": "Chờ gửi",
+    "sending": "Đang gửi…",
+    "sent": "✓ Đã gửi",
+    "tested": "Đã chạy thử",
+    "failed": "✗ Lỗi",
+    "invalid": "Không hợp lệ",
+    "duplicate": "Trùng",
+}
+SENDABLE = ("pending", "failed", "tested")
+EMAIL_RE = re.compile(r'^[^\s@<>(),;:"]+@[^\s@<>(),;:"]+\.[a-z]{2,}$', re.I)
+
+
+class MailerError(Exception):
+    """Lỗi có nội dung hiển thị thẳng cho người dùng."""
+
+
+# ====================================================================== cấu hình
+
+def parse_env(path):
+    values = {}
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except OSError:
+        return values
+    for line in text.splitlines():
+        m = re.match(r"^\s*([A-Za-z0-9_]+)\s*=\s*(.*)$", line)
+        if not m or line.lstrip().startswith("#"):
+            continue
+        value = m.group(2).strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        values[m.group(1)] = value
+    return values
+
+
+def load_config():
+    cfg = dict(CONFIG_DEFAULTS)
+    cfg.update(parse_env(ENV_FILE))
+    for key in CONFIG_DEFAULTS:
+        if os.environ.get(key):
+            cfg[key] = os.environ[key]
+    if not cfg.get("FROM_EMAIL"):
+        cfg["FROM_EMAIL"] = cfg["SMTP_USER"]
+    return cfg
+
+
+def save_config(updates):
+    """Ghi các giá trị vào .env, giữ nguyên những dòng khác."""
+    try:
+        lines = ENV_FILE.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        lines = []
+    remaining = dict(updates)
+    for i, line in enumerate(lines):
+        m = re.match(r"^\s*([A-Za-z0-9_]+)\s*=", line)
+        if m and m.group(1) in remaining and not line.lstrip().startswith("#"):
+            lines[i] = "%s=%s" % (m.group(1), remaining.pop(m.group(1)))
+    lines.extend("%s=%s" % item for item in remaining.items())
+    ENV_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    try:
+        os.chmod(ENV_FILE, 0o600)
+    except OSError:
+        pass
+
+
+def smtp_ready(cfg):
+    return bool(cfg["SMTP_HOST"] and cfg["SMTP_USER"] and cfg["SMTP_PASS"])
+
+
+def sheet_url(cfg):
+    if not cfg["SHEET_ID"]:
+        return ""
+    return "https://docs.google.com/spreadsheets/d/%s/edit#gid=%s" % (cfg["SHEET_ID"], cfg["SHEET_GID"] or "0")
+
+
+def parse_sheet_link(text):
+    """Nhận link Google Sheet (hoặc ID trần), trả về (sheet_id, gid)."""
+    text = text.strip()
+    if not text:
+        return "", "0"
+    m = re.search(r"/spreadsheets/d/([A-Za-z0-9_-]+)", text)
+    sheet_id = m.group(1) if m else text
+    if not re.match(r"^[A-Za-z0-9_-]{20,}$", sheet_id):
+        raise MailerError("Link Google Sheet không hợp lệ.")
+    g = re.search(r"[#?&]gid=(\d+)", text)
+    return sheet_id, (g.group(1) if g else "0")
+
+
+# ====================================================================== lưu trữ
+
+def read_json(path, fallback):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return fallback
+
+
+def write_json(path, value):
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = Path(str(path) + ".tmp")
+    tmp.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+# ====================================================================== danh sách
+
+def fetch_csv(cfg):
+    if cfg["LOCAL_CSV"]:
+        path = Path(cfg["LOCAL_CSV"])
+        if not path.is_absolute():
+            path = ROOT / path
+        try:
+            return path.read_text(encoding="utf-8-sig")
+        except OSError:
+            raise MailerError("Không đọc được file danh sách: %s" % cfg["LOCAL_CSV"])
+    if not cfg["SHEET_ID"]:
+        raise MailerError("Chưa có link Google Sheet — bấm «Cài đặt» để dán link danh sách.")
+    url = "https://docs.google.com/spreadsheets/d/%s/export?format=csv&gid=%s" % (
+        cfg["SHEET_ID"], cfg["SHEET_GID"] or "0")
+    try:
+        with urllib.request.urlopen(url, timeout=20) as res:
+            content_type = res.headers.get("Content-Type", "")
+            data = res.read()
+    except urllib.error.HTTPError:
+        content_type, data = "", b""
+    except ssl.SSLCertVerificationError:
+        raise MailerError("Python trên máy thiếu chứng chỉ SSL nên không mở được Google Sheet.")
+    except (urllib.error.URLError, OSError):
+        raise MailerError("Không kết nối được Google Sheet — kiểm tra mạng rồi thử lại.")
+    if "csv" not in content_type:
+        raise MailerError(
+            'Không đọc được Google Sheet. Hãy bật chia sẻ "Bất kỳ ai có đường liên kết đều xem được".')
+    return data.decode("utf-8-sig", errors="replace")
+
+
+def find_column(header, names):
+    for i, cell in enumerate(header):
+        if any(n in cell for n in names):
+            return i
+    return -1
+
+
+def parse_recipients(csv_text, sent_log):
+    table = list(csv.reader(io.StringIO(csv_text)))
+    if not table:
+        raise MailerError("Sheet đang trống.")
+    header = [h.strip().lower() for h in table[0]]
+    i_email = find_column(header, ("email", "e-mail", "mail"))
+    i_company = find_column(header, ("company", "công ty", "cong ty", "name", "tên"))
+    i_status = find_column(header, ("status", "trạng thái", "trang thai"))
+    if i_email < 0:
+        raise MailerError('Sheet thiếu cột "Email" ở dòng tiêu đề.')
+
+    def cell(row, index):
+        return row[index].strip() if 0 <= index < len(row) else ""
+
+    seen = set()
+    rows = []
+    for n, raw in enumerate(table[1:], start=2):
+        raw_email = cell(raw, i_email)
+        company = cell(raw, i_company)
+        sheet_status = cell(raw, i_status)
+        if not raw_email and not company:
+            continue
+        emails = [e for e in re.split(r"[\s;,]+", raw_email) if e]
+        key = ",".join(sorted(e.lower() for e in emails))
+        row = {
+            "id": "r%d" % n, "rowNumber": n, "email": ", ".join(emails), "emails": emails,
+            "key": key, "company": company, "status": "pending", "note": "", "at": None,
+        }
+        logged = sent_log.get(key)
+        if not emails or not all(EMAIL_RE.match(e) for e in emails):
+            row["status"] = "invalid"
+            row["note"] = "Email sai định dạng" if emails else "Thiếu email"
+        elif not company:
+            row["status"], row["note"] = "invalid", "Thiếu tên công ty"
+        elif key in seen:
+            row["status"], row["note"] = "duplicate", "Trùng email với dòng phía trên"
+        elif logged and logged.get("status") == "sent":
+            row["status"], row["at"] = "sent", logged.get("at")
+        elif re.search(r"sent|đã gửi|da gui|done", sheet_status, re.I):
+            row["status"], row["note"] = "sent", "Sheet ghi: %s" % sheet_status
+        elif logged and logged.get("status") == "failed":
+            row["status"], row["note"], row["at"] = "failed", logged.get("error", ""), logged.get("at")
+        if emails:
+            seen.add(key)
+        rows.append(row)
+    return rows
+
+
+# ====================================================================== nội dung mail
+
+def fill(text, row):
+    def repl(match):
+        name = match.group(1).lower()
+        if name == "company":
+            return row["company"]
+        if name == "email":
+            return row["email"]
+        return match.group(0)
+    return re.sub(r"\{\{\s*([A-Za-z_]+)\s*\}\}", repl, text)
+
+
+def escape_html(text):
+    return (text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;"))
+
+
+def text_to_html(text):
+    h = escape_html(text)
+    h = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", h)
+    h = re.sub(r"(https?://[^\s<]*[^\s<.,;:!?)])", r'<a href="\1" style="color:#0b4ea2">\1</a>', h)
+    h = re.sub(r"(^|[\s:(])([a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,})",
+               r'\1<a href="mailto:\2" style="color:#0b4ea2">\2</a>', h, flags=re.I | re.M)
+    return h.replace("\t", "&nbsp;&nbsp;&nbsp;").replace("\r\n", "\n").replace("\n", "<br>\n")
+
+
+def render(tpl, row, banner_src):
+    """Trả về (subject, text, html, with_banner) cho một người nhận."""
+    subject = re.sub(r"[\r\n]+", " ", fill(tpl["subject"], row)).strip()
+    body = fill(tpl["body"], row)
+    with_banner = bool(tpl.get("attachBanner")) and BANNER_FILE.exists()
+    html = ('<div style="font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:1.6;color:#1a1a1a">'
+            + text_to_html(body))
+    if with_banner:
+        html += ('<br><br><img src="%s" alt="Trust Logistics Network" width="650" '
+                 'style="display:block;max-width:100%%;height:auto;border:0">' % banner_src)
+    html += "</div>"
+    return subject, re.sub(r"\*\*(.+?)\*\*", r"\1", body), html, with_banner
+
+
+def build_message(cfg, tpl, row):
+    subject, text, html, with_banner = render(tpl, row, "cid:" + BANNER_CID)
+    msg = EmailMessage()
+    msg["From"] = formataddr((cfg["FROM_NAME"], cfg["FROM_EMAIL"]))
+    msg["To"] = ", ".join(row["emails"])
+    msg["Subject"] = subject
+    msg["Date"] = formatdate(localtime=True)
+    msg["Message-ID"] = make_msgid(domain=cfg["FROM_EMAIL"].rsplit("@", 1)[-1])
+    msg.set_content(text, cte="quoted-printable")
+    msg.add_alternative(html, subtype="html", cte="quoted-printable")
+    if with_banner:
+        msg.get_payload()[1].add_related(
+            BANNER_FILE.read_bytes(), maintype="image", subtype="jpeg",
+            cid="<%s>" % BANNER_CID, filename="trust-logistics-network.jpg", disposition="inline")
+    return msg
+
+
+def write_preview(tpl, row):
+    subject, _text, html, _ = render(tpl, row, BANNER_FILE.as_uri())
+    page = (
+        '<!doctype html><html lang="vi"><meta charset="utf-8"><title>Xem trước mail</title>'
+        '<body style="margin:0;background:#eef1f6;font-family:Arial,Helvetica,sans-serif">'
+        '<div style="max-width:760px;margin:24px auto;background:#fff;border:1px solid #dfe5ee;border-radius:10px">'
+        '<div style="padding:16px 20px;border-bottom:1px solid #dfe5ee">'
+        '<div style="font-size:17px;font-weight:bold;color:#152033">%s</div>'
+        '<div style="font-size:13px;color:#5d6b82;margin-top:4px">Tới: %s &lt;%s&gt;</div></div>'
+        '<div style="padding:20px">%s</div></div></body></html>'
+    ) % (escape_html(subject), escape_html(row["company"]), escape_html(row["email"]), html)
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    PREVIEW_FILE.write_text(page, encoding="utf-8")
+    return PREVIEW_FILE
+
+
+# ====================================================================== SMTP
+
+def open_smtp(cfg):
+    if not smtp_ready(cfg):
+        raise MailerError("Chưa có mật khẩu SMTP — bấm «Cài đặt» để nhập.")
+    host, port = cfg["SMTP_HOST"], int(cfg["SMTP_PORT"] or 465)
+    context = ssl.create_default_context()
+    if port == 465:
+        smtp = smtplib.SMTP_SSL(host, port, timeout=30, context=context)
+    else:
+        smtp = smtplib.SMTP(host, port, timeout=30)
+        smtp.ehlo()
+        if smtp.has_extn("starttls"):
+            smtp.starttls(context=context)
+            smtp.ehlo()
+        elif host not in ("localhost", "127.0.0.1"):
+            smtp.close()
+            raise MailerError("Máy chủ mail không hỗ trợ mã hoá ở cổng %d — hãy dùng cổng 465." % port)
+    try:
+        smtp.login(cfg["SMTP_USER"], cfg["SMTP_PASS"])
+    except Exception:
+        smtp.close()
+        raise
+    return smtp
+
+
+def close_smtp(smtp):
+    try:
+        smtp.quit()
+    except Exception:
+        pass
+
+
+def is_auth_error(exc):
+    return isinstance(exc, smtplib.SMTPAuthenticationError)
+
+
+def _decode(value):
+    if isinstance(value, bytes):
+        value = value.decode("utf-8", errors="replace")
+    return re.sub(r"\s+", " ", str(value)).strip()[:200]
+
+
+def explain(exc):
+    if isinstance(exc, MailerError):
+        return str(exc)
+    if is_auth_error(exc):
+        return "Máy chủ từ chối đăng nhập — sai tài khoản hoặc mật khẩu SMTP."
+    if isinstance(exc, smtplib.SMTPRecipientsRefused):
+        parts = ["%s: %s %s" % (addr, code, _decode(msg)) for addr, (code, msg) in exc.recipients.items()]
+        return "Địa chỉ bị từ chối — " + "; ".join(parts)
+    if isinstance(exc, smtplib.SMTPResponseException):
+        return "Máy chủ trả lời: %s %s" % (exc.smtp_code, _decode(exc.smtp_error))
+    if isinstance(exc, ssl.SSLCertVerificationError):
+        return "Chứng chỉ bảo mật của máy chủ mail không hợp lệ."
+    if isinstance(exc, (socket.timeout, TimeoutError)):
+        return "Máy chủ mail không phản hồi (hết thời gian chờ)."
+    if isinstance(exc, (smtplib.SMTPServerDisconnected, ConnectionError, socket.gaierror, OSError)):
+        return "Không kết nối được máy chủ mail (%s)." % _decode(exc)
+    return _decode(exc) or exc.__class__.__name__
+
+
+def send_one(cfg, smtp, msg):
+    """Gửi 1 mail; tự kết nối lại nếu máy chủ đã ngắt. Trả về (smtp, refused)."""
+    try:
+        return smtp, smtp.send_message(msg)
+    except smtplib.SMTPServerDisconnected:
+        smtp = open_smtp(cfg)
+        return smtp, smtp.send_message(msg)
+
+
+class SendJob(threading.Thread):
+    """Luồng gửi mail; báo tiến trình về giao diện qua hàm emit(event, payload)."""
+
+    def __init__(self, cfg, tpl, rows, delay_sec, dry_run, sent_log, emit):
+        super().__init__(daemon=True)
+        self.cfg, self.tpl, self.rows = cfg, tpl, rows
+        self.delay_sec, self.dry_run = delay_sec, dry_run
+        self.sent_log, self.emit = sent_log, emit
+        self.stop_event = threading.Event()
+        self.sent = self.failed = 0
+
+    def stop(self):
+        self.stop_event.set()
+
+    def log(self, level, text):
+        self.emit("log", {"level": level, "text": text, "at": time.time()})
+
+    def progress(self, current=None, next_at=None):
+        self.emit("progress", {"sent": self.sent, "failed": self.failed,
+                               "current": current, "next_at": next_at})
+
+    def row(self, row, status, note=""):
+        self.emit("row", {"id": row["id"], "status": status, "note": note, "at": time.time()})
+
+    def run(self):
+        smtp = None
+        aborted, message = False, ""
+        total = len(self.rows)
+        try:
+            if not self.dry_run:
+                smtp = open_smtp(self.cfg)
+                self.log("info", "Đã đăng nhập máy chủ mail thành công.")
+            streak = 0
+            for i, row in enumerate(self.rows):
+                if self.stop_event.is_set():
+                    break
+                tag = "[%d/%d]" % (i + 1, total)
+                who = "%s <%s>" % (row["company"], row["email"])
+                self.row(row, "sending")
+                self.progress(current=row["id"])
+                try:
+                    msg = build_message(self.cfg, self.tpl, row)
+                    if self.dry_run:
+                        time.sleep(0.6)
+                        self.row(row, "tested", "Chạy thử — chưa gửi thật")
+                        self.log("ok", "%s (chạy thử) %s" % (tag, who))
+                    else:
+                        smtp, refused = send_one(self.cfg, smtp, msg)
+                        note = ""
+                        if refused:
+                            note = "Bị từ chối một phần: " + ", ".join(refused)
+                        self.sent_log[row["key"]] = {
+                            "status": "sent", "at": time.time(), "company": row["company"],
+                            "messageId": msg["Message-ID"]}
+                        write_json(LOG_FILE, self.sent_log)
+                        self.row(row, "sent", note)
+                        self.log("ok", "%s Đã gửi %s" % (tag, who))
+                    self.sent += 1
+                    streak = 0
+                except Exception as exc:  # lỗi của riêng người nhận này
+                    reason = explain(exc)
+                    if not self.dry_run:
+                        self.sent_log[row["key"]] = {
+                            "status": "failed", "at": time.time(), "company": row["company"],
+                            "error": reason}
+                        write_json(LOG_FILE, self.sent_log)
+                    self.row(row, "failed", reason)
+                    self.log("error", "%s LỖI %s — %s" % (tag, who, reason))
+                    self.failed += 1
+                    streak += 1
+                    if is_auth_error(exc) or streak >= 5:
+                        aborted = True
+                        message = reason if is_auth_error(exc) else (
+                            "Tự dừng vì 5 mail liên tiếp bị lỗi — kiểm tra máy chủ mail trước khi gửi tiếp.")
+                        break
+                if i < total - 1 and not self.stop_event.is_set():
+                    pause = 0.3 if self.dry_run else self.delay_sec * random.uniform(0.8, 1.2)
+                    self.progress(next_at=time.time() + pause)
+                    self.stop_event.wait(pause)
+        except Exception as exc:  # không đăng nhập / không kết nối được
+            aborted, message = True, explain(exc)
+        finally:
+            if smtp is not None:
+                close_smtp(smtp)
+
+        state = "error" if aborted else ("stopped" if self.stop_event.is_set() else "done")
+        label = {"error": "Dừng vì lỗi", "stopped": "Đã dừng theo yêu cầu", "done": "Hoàn tất"}[state]
+        self.log("error" if aborted else "info", "%s: %d thành công, %d lỗi, trên tổng %d.%s" % (
+            label, self.sent, self.failed, total, (" " + message) if message else ""))
+        self.emit("done", {"state": state, "message": message, "sent": self.sent,
+                           "failed": self.failed, "at": time.time()})
+
+
+# ====================================================================== cập nhật
+
+def parse_version(text):
+    numbers = re.findall(r"\d+", str(text))
+    return tuple(int(n) for n in numbers[:4]) or (0,)
+
+
+def fetch_latest_release(api_url=None):
+    """Hỏi GitHub bản phát hành mới nhất. Trả về dict version/notes/url/size/sha256."""
+    if not (api_url or UPDATE_REPO):
+        raise MailerError("Bản này chưa được khai báo nơi tải cập nhật.")
+    url = api_url or "https://api.github.com/repos/%s/releases/latest" % UPDATE_REPO
+    request = urllib.request.Request(url, headers={
+        "Accept": "application/vnd.github+json", "User-Agent": "TrustMailer-Updater"})
+    try:
+        with urllib.request.urlopen(request, timeout=20) as res:
+            data = json.loads(res.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            raise MailerError("Chưa có bản phát hành nào để cập nhật.")
+        if exc.code in (403, 429):
+            raise MailerError("GitHub tạm giới hạn số lần kiểm tra — thử lại sau ít phút.")
+        raise MailerError("GitHub trả lời lỗi %d khi kiểm tra bản mới." % exc.code)
+    except (urllib.error.URLError, OSError, ValueError):
+        raise MailerError("Không kết nối được GitHub để kiểm tra bản mới.")
+    asset = next((a for a in data.get("assets", []) if a.get("name") == UPDATE_ASSET), None)
+    if not asset:
+        raise MailerError("Bản phát hành mới nhất chưa có file %s." % UPDATE_ASSET)
+    download_url = str(asset.get("browser_download_url", ""))
+    if not api_url and not download_url.startswith("https://github.com/"):
+        raise MailerError("Đường dẫn tải bản mới không hợp lệ.")
+    digest = str(asset.get("digest") or "")
+    return {
+        "version": str(data.get("tag_name", "")).lstrip("vV"),
+        "notes": str(data.get("body") or "").strip(),
+        "url": download_url,
+        "size": int(asset.get("size") or 0),
+        "sha256": digest[7:].lower() if digest.startswith("sha256:") else "",
+    }
+
+
+def download_update(info, dest, on_progress=None):
+    """Tải file bản mới về `dest`, đối chiếu kích thước và mã SHA-256 do GitHub công bố."""
+    dest = Path(dest)
+    request = urllib.request.Request(info["url"], headers={
+        "Accept": "application/octet-stream", "User-Agent": "TrustMailer-Updater"})
+    sha, done, last = hashlib.sha256(), 0, -1
+    try:
+        with urllib.request.urlopen(request, timeout=30) as res, open(dest, "wb") as out:
+            while True:
+                chunk = res.read(65536)
+                if not chunk:
+                    break
+                out.write(chunk)
+                sha.update(chunk)
+                done += len(chunk)
+                percent = min(100, done * 100 // info["size"]) if info["size"] else 0
+                if on_progress and percent != last:
+                    last = percent
+                    on_progress(percent)
+    except PermissionError:
+        raise MailerError("Không ghi được vào thư mục chứa chương trình — hãy chuyển file .exe "
+                          "sang thư mục khác (ví dụ Documents) rồi cập nhật lại.")
+    except (urllib.error.URLError, OSError):
+        _remove_quietly(dest)
+        raise MailerError("Tải bản mới thất bại — kiểm tra mạng rồi thử lại.")
+    with open(dest, "rb") as f:
+        is_exe = f.read(2) == b"MZ"
+    size_ok = not info["size"] or done == info["size"]
+    hash_ok = not info["sha256"] or sha.hexdigest() == info["sha256"]
+    if not (is_exe and size_ok and hash_ok):
+        _remove_quietly(dest)
+        raise MailerError("File tải về không khớp với bản phát hành — thử cập nhật lại.")
+    return dest
+
+
+def _remove_quietly(path):
+    try:
+        Path(path).unlink()
+    except OSError:
+        pass
+
+
+def update_paths(exe=None):
+    exe = Path(exe or sys.executable)
+    return exe, exe.with_name(exe.stem + ".new"), exe.with_name(exe.stem + ".old" + exe.suffix)
+
+
+def apply_update(new_path, extra_args=(), exe=None, launch=True):
+    """Đổi tên file đang chạy thành *.old, đưa bản mới vào chỗ cũ rồi mở bản mới.
+
+    Windows không cho ghi đè file .exe đang chạy nhưng cho đổi tên, nên làm theo cách này.
+    """
+    exe, _new, old = update_paths(exe)
+    try:
+        _remove_quietly(old)
+        os.replace(exe, old)
+        try:
+            os.replace(new_path, exe)
+        except OSError:
+            os.replace(old, exe)
+            raise
+    except OSError:
+        raise MailerError("Không thay được file chương trình — hãy đóng các cửa sổ Trust Mailer khác, "
+                          "hoặc chuyển file .exe sang thư mục khác (ví dụ Documents).")
+    if not launch:
+        return None
+    # Báo cho bộ khởi động PyInstaller coi đây là một lần chạy mới, không kế thừa bản cũ.
+    env = dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1")
+    flags = 0
+    if sys.platform == "win32":
+        flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+    return subprocess.Popen([str(exe)] + list(extra_args), env=env, cwd=str(exe.parent),
+                            close_fds=True, creationflags=flags)
+
+
+# ====================================================================== giao diện
+
+import tkinter as tk  # noqa: E402
+from tkinter import font as tkfont  # noqa: E402
+from tkinter import messagebox, ttk  # noqa: E402
+
+NAVY, NAVY_DEEP, RED = "#0b2f6b", "#082250", "#d4202c"
+INK, MUTED, BG, LINE = "#152033", "#5d6b82", "#f3f5f9", "#c9d2df"
+ROW_COLORS = {
+    "pending": {"foreground": "#47546a"},
+    "sending": {"foreground": "#0b4ea2", "background": "#dbe9ff"},
+    "sent": {"foreground": "#16794a"},
+    "tested": {"foreground": "#5b3fa8"},
+    "failed": {"foreground": "#b3261e", "background": "#fdeceb"},
+    "invalid": {"foreground": "#8a5a00"},
+    "duplicate": {"foreground": "#8a5a00"},
+}
+
+
+def clock(ts):
+    return time.strftime("%H:%M:%S", time.localtime(ts))
+
+
+class App(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("Trust Mailer %s" % APP_VERSION)
+        width = min(1280, self.winfo_screenwidth() - 60)
+        height = min(840, self.winfo_screenheight() - 120)
+        self.geometry("%dx%d" % (width, height))
+        self.minsize(min(1000, width), min(700, height))
+        self.configure(bg=BG)
+
+        self.cfg = load_config()
+        self.sent_log = read_json(LOG_FILE, {})
+        self.template = dict(DEFAULT_TEMPLATE)
+        self.template.update(read_json(TEMPLATE_FILE, {}))
+        self.rows = []
+        self.job = None            # SendJob đang chạy
+        self.job_info = None       # số liệu hiển thị của lượt gần nhất
+        self.events = queue.Queue()
+        self.busy = 0              # số tác vụ nền (tải sheet, kiểm tra, gửi thử)
+        self.save_after = None
+        self.updating = False      # đang tải bản mới
+
+        self._style()
+        self._build()
+        self._fill_template(self.template)
+        self._render_config()
+        self._render_job()
+        self.protocol("WM_DELETE_WINDOW", self.on_close)
+        self.after(100, self._poll)
+        self.after(500, self._tick)
+        self.after(200, lambda: self.reload_rows(silent=True))
+
+    # ------------------------------------------------------------ dựng giao diện
+    def _style(self):
+        size = 13 if sys.platform == "darwin" else 10
+        for name in ("TkDefaultFont", "TkTextFont", "TkMenuFont", "TkHeadingFont"):
+            tkfont.nametofont(name).configure(size=size)
+        tkfont.nametofont("TkFixedFont").configure(size=size - 1)
+        base = tkfont.nametofont("TkDefaultFont")
+        self.font_bold = base.copy()
+        self.font_bold.configure(weight="bold")
+        self.font_title = base.copy()
+        self.font_title.configure(weight="bold", size=size + 5)
+        self.font_small = base.copy()
+        self.font_small.configure(size=size - 1)
+
+        s = ttk.Style(self)
+        s.theme_use("clam")
+        s.configure(".", background=BG, foreground=INK, bordercolor=LINE, lightcolor=BG, darkcolor=BG)
+        s.configure("TLabelframe", background=BG, bordercolor=LINE, padding=12)
+        s.configure("TLabelframe.Label", background=BG, foreground=NAVY, font=self.font_bold)
+        s.configure("Hint.TLabel", foreground=MUTED, font=self.font_small)
+        s.configure("Bold.TLabel", font=self.font_bold)
+        s.configure("Notice.TLabel", foreground="#b3261e", font=self.font_small)
+        s.configure("TEntry", fieldbackground="#ffffff", padding=5)
+        s.configure("TSpinbox", fieldbackground="#ffffff", padding=5, arrowsize=14)
+        s.configure("TButton", padding=(12, 6), background="#ffffff")
+        s.map("TButton", background=[("disabled", "#eceff4"), ("active", "#e9eef6")],
+              foreground=[("disabled", "#9aa3b2")])
+        for name, color, hover in (("Primary", NAVY, NAVY_DEEP), ("Danger", RED, "#b51a25")):
+            s.configure(name + ".TButton", background=color, foreground="#ffffff",
+                        font=self.font_bold, padding=(20, 8), bordercolor=color)
+            s.map(name + ".TButton",
+                  background=[("disabled", "#aab4c6"), ("active", hover)],
+                  foreground=[("disabled", "#eef1f6")])
+        s.configure("Accent.TButton", background="#ffc24a", foreground="#3a2a00", font=self.font_bold,
+                    bordercolor="#ffc24a")
+        s.map("Accent.TButton", background=[("disabled", "#d8c9a3"), ("active", "#ffd47a")],
+              foreground=[("disabled", "#6b5d3a")])
+        s.configure("TCheckbutton", background=BG)
+        s.map("TCheckbutton", background=[("active", BG)])
+        s.configure("Treeview", background="#ffffff", fieldbackground="#ffffff", rowheight=size * 2 + 2,
+                    bordercolor=LINE)
+        s.configure("Treeview.Heading", background="#e9edf4", foreground=MUTED, font=self.font_small,
+                    padding=(6, 5))
+        s.configure("green.Horizontal.TProgressbar", troughcolor="#e1e6ef", background="#16794a",
+                    bordercolor="#e1e6ef", lightcolor="#16794a", darkcolor="#16794a")
+        s.configure("violet.Horizontal.TProgressbar", troughcolor="#e1e6ef", background="#5b3fa8",
+                    bordercolor="#e1e6ef", lightcolor="#5b3fa8", darkcolor="#5b3fa8")
+
+    def _build(self):
+        # ----- thanh tiêu đề
+        head = tk.Frame(self, bg=NAVY)
+        head.pack(fill="x")
+        tk.Label(head, text="Trust Mailer", bg=NAVY, fg="#ffffff", font=self.font_title).pack(
+            side="left", padx=(18, 14), pady=10)
+        self.verify_btn = ttk.Button(head, text="Kiểm tra kết nối", command=self.verify_smtp)
+        self.verify_btn.pack(side="right", padx=(6, 18))
+        ttk.Button(head, text="Cài đặt", command=self.open_settings).pack(side="right", padx=6)
+        self.update_btn = ttk.Button(head, text="Cập nhật", command=self.check_update)
+        self.update_btn.pack(side="right", padx=6)
+        self.smtp_label = tk.Label(head, bg=NAVY, font=self.font_bold)
+        self.smtp_label.pack(side="right", padx=10)
+        # Đóng gói sau cùng để khi cửa sổ hẹp thì dòng này bị cắt bớt, không phải các nút.
+        self.from_label = tk.Label(head, bg=NAVY, fg="#cfd9ec", font=self.font_small, anchor="w")
+        self.from_label.pack(side="left", fill="x", expand=True)
+
+        body = ttk.Frame(self, padding=14)
+        body.pack(fill="both", expand=True)
+        body.columnconfigure(0, weight=5, uniform="col")
+        body.columnconfigure(1, weight=6, uniform="col")
+        body.rowconfigure(0, weight=1)
+
+        # ----- cột trái: nội dung
+        left = ttk.Labelframe(body, text="1 · Nội dung mail")
+        left.grid(row=0, column=0, sticky="nsew", padx=(0, 7))
+        left.columnconfigure(0, weight=1)
+        left.rowconfigure(3, weight=1)
+
+        ttk.Label(left, text="Tiêu đề", style="Bold.TLabel").grid(row=0, column=0, sticky="w")
+        self.subject_var = tk.StringVar()
+        self.subject_var.trace_add("write", lambda *_: self._queue_save())
+        ttk.Entry(left, textvariable=self.subject_var).grid(row=1, column=0, sticky="ew", pady=(4, 10))
+
+        ttk.Label(left, text="Nội dung", style="Bold.TLabel").grid(row=2, column=0, sticky="w")
+        text_box = ttk.Frame(left)
+        text_box.grid(row=3, column=0, sticky="nsew", pady=(4, 6))
+        text_box.columnconfigure(0, weight=1)
+        text_box.rowconfigure(0, weight=1)
+        self.body_text = tk.Text(text_box, wrap="word", undo=True, height=8, width=20, bg="#ffffff", fg=INK,
+                                 insertbackground=INK, relief="solid", bd=1, highlightthickness=0,
+                                 padx=8, pady=8, spacing1=1, spacing3=1,
+                                 font=tkfont.nametofont("TkTextFont"))
+        self.body_text.grid(row=0, column=0, sticky="nsew")
+        scroll = ttk.Scrollbar(text_box, command=self.body_text.yview)
+        scroll.grid(row=0, column=1, sticky="ns")
+        self.body_text.configure(yscrollcommand=scroll.set)
+        self.body_text.bind("<<Modified>>", self._on_body_modified)
+
+        ttk.Label(left, style="Hint.TLabel", wraplength=480, justify="left", text=(
+            "{{Company}} sẽ được thay bằng tên công ty của từng dòng trong sheet. "
+            "Bọc chữ trong **hai dấu sao** để in đậm. Link và email tự thành liên kết."
+        )).grid(row=4, column=0, sticky="w")
+
+        banner = ttk.Frame(left)
+        banner.grid(row=5, column=0, sticky="ew", pady=(10, 0))
+        self.banner_var = tk.BooleanVar(value=True)
+        self.banner_check = ttk.Checkbutton(banner, text="Chèn hình banner vào cuối mail",
+                                            variable=self.banner_var, command=self._queue_save)
+        self.banner_check.pack(side="left")
+        self.banner_btn = ttk.Button(banner, text="Xem hình", command=self.open_banner)
+        self.banner_btn.pack(side="left", padx=10)
+
+        actions = ttk.Frame(left)
+        actions.grid(row=6, column=0, sticky="ew", pady=(10, 0))
+        ttk.Button(actions, text="Xem trước mail", command=self.preview).pack(side="left")
+        ttk.Button(actions, text="Khôi phục nội dung mẫu", command=self.reset_template).pack(
+            side="left", padx=8)
+
+        ttk.Label(left, text="Gửi thử 1 mail tới địa chỉ của bạn", style="Bold.TLabel").grid(
+            row=7, column=0, sticky="w", pady=(14, 4))
+        test = ttk.Frame(left)
+        test.grid(row=8, column=0, sticky="ew")
+        test.columnconfigure(0, weight=1)
+        self.test_var = tk.StringVar()
+        ttk.Entry(test, textvariable=self.test_var).grid(row=0, column=0, sticky="ew")
+        self.test_btn = ttk.Button(test, text="Gửi thử", command=self.send_test)
+        self.test_btn.grid(row=0, column=1, padx=(8, 0))
+
+        # ----- cột phải
+        right = ttk.Frame(body)
+        right.grid(row=0, column=1, sticky="nsew", padx=(7, 0))
+        right.columnconfigure(0, weight=1)
+        right.rowconfigure(0, weight=3)
+        right.rowconfigure(1, weight=2)
+
+        lst = ttk.Labelframe(right, text="2 · Danh sách người nhận")
+        lst.grid(row=0, column=0, sticky="nsew", pady=(0, 10))
+        lst.columnconfigure(0, weight=1)
+        lst.rowconfigure(1, weight=1)
+
+        top = ttk.Frame(lst)
+        top.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+        self.counts_label = ttk.Label(top, style="Bold.TLabel")
+        self.counts_label.pack(side="left")
+        self.reload_btn = ttk.Button(top, text="Tải lại từ Sheet", command=self.reload_rows)
+        self.reload_btn.pack(side="right")
+        ttk.Button(top, text="Mở Google Sheet", command=self.open_sheet).pack(side="right", padx=8)
+
+        columns = ("num", "company", "email", "status", "note")
+        self.tree = ttk.Treeview(lst, columns=columns, show="headings", selectmode="none", height=4)
+        for col, title, width, stretch in (
+                ("num", "#", 44, False), ("company", "CÔNG TY", 190, True), ("email", "EMAIL", 200, True),
+                ("status", "TRẠNG THÁI", 105, False), ("note", "GHI CHÚ", 190, True)):
+            self.tree.heading(col, text=title, anchor="w")
+            self.tree.column(col, width=width, minwidth=40, stretch=stretch, anchor="w")
+        for status, colors in ROW_COLORS.items():
+            self.tree.tag_configure(status, **colors)
+        self.tree.grid(row=1, column=0, sticky="nsew")
+        tree_scroll = ttk.Scrollbar(lst, command=self.tree.yview)
+        tree_scroll.grid(row=1, column=1, sticky="ns")
+        self.tree.configure(yscrollcommand=tree_scroll.set)
+        self.empty_label = ttk.Label(lst, style="Hint.TLabel", background="#ffffff", justify="center")
+
+        bottom = ttk.Frame(lst)
+        bottom.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+        self.reset_log_btn = ttk.Button(bottom, text="Xoá lịch sử đã gửi", command=self.reset_log)
+        self.reset_log_btn.pack(side="right")
+
+        send = ttk.Labelframe(right, text="3 · Gửi và theo dõi")
+        send.grid(row=1, column=0, sticky="nsew")
+        send.columnconfigure(0, weight=1)
+        send.rowconfigure(4, weight=1)
+
+        opts = ttk.Frame(send)
+        opts.grid(row=0, column=0, sticky="ew")
+        ttk.Label(opts, text="Nghỉ giữa 2 mail (giây)").pack(side="left")
+        self.delay_var = tk.StringVar(value="20")
+        ttk.Spinbox(opts, from_=2, to=600, width=5, textvariable=self.delay_var).pack(side="left", padx=(6, 18))
+        ttk.Label(opts, text="Số mail tối đa lượt này").pack(side="left")
+        self.limit_var = tk.StringVar()
+        ttk.Entry(opts, width=7, textvariable=self.limit_var).pack(side="left", padx=6)
+        ttk.Label(opts, text="(để trống = gửi hết)", style="Hint.TLabel").pack(side="left")
+
+        run = ttk.Frame(send)
+        run.grid(row=1, column=0, sticky="ew", pady=(10, 8))
+        self.dry_var = tk.BooleanVar(value=False)
+        self.dry_check = ttk.Checkbutton(run, text="Chạy thử — không gửi mail thật",
+                                         variable=self.dry_var, command=self._render_job)
+        self.dry_check.pack(side="left")
+        self.start_btn = ttk.Button(run, text="Bắt đầu gửi", style="Primary.TButton", command=self.start_send)
+        self.start_btn.pack(side="right")
+        self.stop_btn = ttk.Button(run, text="Dừng", style="Danger.TButton", command=self.stop_send)
+
+        self.bar = ttk.Progressbar(send, mode="determinate", style="green.Horizontal.TProgressbar")
+        self.bar.grid(row=2, column=0, sticky="ew")
+        status = ttk.Frame(send)
+        status.grid(row=3, column=0, sticky="ew", pady=(5, 6))
+        self.progress_left = ttk.Label(status, text="Chưa chạy lượt nào.", style="Bold.TLabel")
+        self.progress_left.pack(side="left")
+        self.progress_right = ttk.Label(status, style="Hint.TLabel")
+        self.progress_right.pack(side="right")
+
+        log_box = ttk.Frame(send)
+        log_box.grid(row=4, column=0, sticky="nsew")
+        log_box.columnconfigure(0, weight=1)
+        log_box.rowconfigure(0, weight=1)
+        self.log_text = tk.Text(log_box, height=5, width=20, wrap="word", bg="#0f1a2e", fg="#cfd8e6", bd=0,
+                                highlightthickness=0, padx=10, pady=8, state="disabled",
+                                font=tkfont.nametofont("TkFixedFont"))
+        self.log_text.grid(row=0, column=0, sticky="nsew")
+        log_scroll = ttk.Scrollbar(log_box, command=self.log_text.yview)
+        log_scroll.grid(row=0, column=1, sticky="ns")
+        self.log_text.configure(yscrollcommand=log_scroll.set)
+        self.log_text.tag_configure("time", foreground="#7385a3")
+        self.log_text.tag_configure("ok", foreground="#7fe0a9")
+        self.log_text.tag_configure("error", foreground="#ff9c95")
+        self.log_text.tag_configure("info", foreground="#cfd8e6")
+
+    # ------------------------------------------------------------ tiện ích
+    def report_callback_exception(self, exc_type, exc, tb):
+        """Bản .exe không có cửa sổ dòng lệnh, nên lỗi bất ngờ phải hiện ra hộp thoại."""
+        import traceback
+        detail = "".join(traceback.format_exception(exc_type, exc, tb))
+        try:
+            DATA_DIR.mkdir(parents=True, exist_ok=True)
+            (DATA_DIR / "error.log").write_text(detail, encoding="utf-8")
+        except OSError:
+            pass
+        sys.stderr.write(detail)
+        messagebox.showerror("Trust Mailer", "Có lỗi bất ngờ:\n\n%s: %s" % (exc_type.__name__, exc), parent=self)
+
+    def confirm(self, title, message):
+        return messagebox.askyesno(title, message, parent=self)
+
+    def show_info(self, title, message):
+        messagebox.showinfo(title, message, parent=self)
+
+    def show_error(self, message):
+        messagebox.showerror("Trust Mailer", message, parent=self)
+
+    def is_running(self):
+        return self.job is not None and self.job.is_alive()
+
+    def current_template(self):
+        return {"subject": self.subject_var.get(),
+                "body": self.body_text.get("1.0", "end-1c"),
+                "attachBanner": bool(self.banner_var.get())}
+
+    def _fill_template(self, tpl):
+        self.subject_var.set(tpl["subject"])
+        self.body_text.delete("1.0", "end")
+        self.body_text.insert("1.0", tpl["body"])
+        self.body_text.edit_reset()
+        self.body_text.edit_modified(False)
+        self.banner_var.set(bool(tpl.get("attachBanner")))
+
+    def _on_body_modified(self, _event=None):
+        if self.body_text.edit_modified():
+            self.body_text.edit_modified(False)
+            self._queue_save()
+
+    def _queue_save(self):
+        if self.save_after:
+            self.after_cancel(self.save_after)
+        self.save_after = self.after(800, self._save_template)
+
+    def _save_template(self):
+        self.save_after = None
+        self.template = self.current_template()
+        try:
+            write_json(TEMPLATE_FILE, self.template)
+        except OSError:
+            pass
+
+    def sample_row(self):
+        for row in self.rows:
+            if row["company"] and row["emails"] and row["status"] not in ("invalid", "duplicate"):
+                return row
+        return {"id": "sample", "company": "Golden Top Logistics (HK) Ltd.",
+                "email": "partner@example.com", "emails": ["partner@example.com"], "key": "sample"}
+
+    def run_bg(self, work, on_ok=None, on_error=None):
+        """Chạy tác vụ mạng ở luồng nền, trả kết quả về luồng giao diện.
+
+        Không truyền on_error thì lỗi được hiện bằng hộp thoại.
+        """
+        self.busy += 1
+        self._render_job()
+
+        def target():
+            try:
+                self.events.put(("bg", (on_ok, on_error, work(), None)))
+            except Exception as exc:
+                self.events.put(("bg", (on_ok, on_error, None, exc)))
+
+        threading.Thread(target=target, daemon=True).start()
+
+    def add_log(self, level, text, at=None):
+        self.log_text.configure(state="normal")
+        self.log_text.insert("end", clock(at or time.time()) + "  ", "time")
+        self.log_text.insert("end", text + "\n", level)
+        self.log_text.configure(state="disabled")
+        self.log_text.see("end")
+
+    # ------------------------------------------------------------ hiển thị
+    def _render_config(self):
+        cfg = self.cfg
+        self.from_label.configure(text="Gửi từ: %s <%s>  ·  %s:%s" % (
+            cfg["FROM_NAME"], cfg["FROM_EMAIL"], cfg["SMTP_HOST"], cfg["SMTP_PORT"]))
+        ready = smtp_ready(cfg)
+        self.smtp_label.configure(text="● Đã có thông tin SMTP" if ready else "● Chưa có mật khẩu SMTP",
+                                  fg="#6ee7a8" if ready else "#ffc24a")
+        has_banner = BANNER_FILE.exists()
+        self.banner_check.configure(state="normal" if has_banner else "disabled")
+        self.banner_btn.configure(state="normal" if has_banner else "disabled")
+        if not ready:
+            self.dry_var.set(True)
+
+    def _values(self, row):
+        note = row["note"]
+        if not note and row["at"] and row["status"] in ("sent", "failed"):
+            note = "lúc " + clock(row["at"])
+        return (row["rowNumber"], row["company"] or "—", row["email"] or "—",
+                STATUS_LABEL.get(row["status"], row["status"]), note)
+
+    def _render_rows(self):
+        self.tree.delete(*self.tree.get_children())
+        for row in self.rows:
+            self.tree.insert("", "end", iid=row["id"], values=self._values(row), tags=(row["status"],))
+        if self.rows:
+            self.empty_label.place_forget()
+        else:
+            if self.cfg["SHEET_ID"] or self.cfg["LOCAL_CSV"]:
+                text = ("Sheet chưa có dòng nào.\nĐiền cột Email và Company trong Google Sheet\n"
+                        "rồi bấm «Tải lại từ Sheet».")
+            else:
+                text = ("Chưa có link Google Sheet.\nBấm «Cài đặt» ở góc trên bên phải\n"
+                        "rồi dán link danh sách vào.")
+            self.empty_label.configure(text=text)
+            self.empty_label.place(in_=self.tree, relx=0.5, rely=0.5, anchor="center")
+        self._render_counts()
+
+    def _count(self, statuses):
+        return sum(1 for r in self.rows if r["status"] in statuses)
+
+    def _render_counts(self):
+        parts = ["Cần gửi %d" % self._count(SENDABLE), "Đã gửi %d" % self._count(("sent",))]
+        if self._count(("failed",)):
+            parts.append("Lỗi %d" % self._count(("failed",)))
+        skipped = self._count(("invalid", "duplicate"))
+        if skipped:
+            parts.append("Bỏ qua %d" % skipped)
+        self.counts_label.configure(text="   ·   ".join(parts))
+        self._render_job()
+
+    def _render_job(self):
+        running = self.is_running()
+        ready = smtp_ready(self.cfg)
+        idle = not running and self.busy == 0
+        if running:
+            self.start_btn.pack_forget()
+            self.stop_btn.pack(side="right")
+            stopping = self.job.stop_event.is_set()
+            self.stop_btn.configure(text="Đang dừng…" if stopping else "Dừng",
+                                    state="disabled" if stopping else "normal")
+        else:
+            self.stop_btn.pack_forget()
+            self.start_btn.pack(side="right")
+        sendable = self._count(SENDABLE)
+        self.start_btn.configure(
+            text="Bắt đầu chạy thử" if self.dry_var.get() else "Bắt đầu gửi",
+            state="normal" if (idle and sendable) else "disabled")
+        self.dry_check.configure(state="normal" if (ready and not running) else "disabled")
+        self.reload_btn.configure(state="normal" if idle else "disabled")
+        self.reset_log_btn.configure(state="normal" if idle else "disabled")
+        self.test_btn.configure(state="normal" if (idle and ready) else "disabled")
+        self.verify_btn.configure(state="normal" if (idle and ready) else "disabled")
+        self.update_btn.configure(state="normal" if (idle and not self.updating) else "disabled")
+
+        info = self.job_info
+        if not info:
+            return
+        done = info["sent"] + info["failed"]
+        self.bar.configure(maximum=max(info["total"], 1), value=done,
+                           style=("violet" if info["dry"] else "green") + ".Horizontal.TProgressbar")
+        state_text = {"running": "Đang chạy thử" if info["dry"] else "Đang gửi", "stopping": "Đang dừng",
+                      "done": "Hoàn tất", "stopped": "Đã dừng", "error": "Dừng vì lỗi"}[info["state"]]
+        self.progress_left.configure(text="%d/%d  ·  %s  ·  %d thành công, %d lỗi" % (
+            done, info["total"], state_text, info["sent"], info["failed"]))
+
+    def _tick(self):
+        info = self.job_info
+        text = ""
+        if info and info["state"] in ("running", "stopping"):
+            if info.get("current"):
+                row = next((r for r in self.rows if r["id"] == info["current"]), None)
+                text = "Đang gửi: %s" % row["company"] if row else "Đang gửi…"
+            elif info.get("next_at"):
+                text = "Mail kế tiếp sau %d giây" % max(0, int(info["next_at"] - time.time() + 0.99))
+        elif info and info.get("finished_at"):
+            text = "Kết thúc lúc " + clock(info["finished_at"])
+        self.progress_right.configure(text=text)
+        self.after(500, self._tick)
+
+    # ------------------------------------------------------------ nhận sự kiện từ luồng nền
+    def _poll(self):
+        try:
+            while True:
+                kind, payload = self.events.get_nowait()
+                getattr(self, "_on_" + kind)(payload)
+        except queue.Empty:
+            pass
+        self.after(100, self._poll)
+
+    def _on_bg(self, payload):
+        on_ok, on_error, result, exc = payload
+        self.busy -= 1
+        self._render_job()
+        if exc is None:
+            if on_ok:
+                on_ok(result)
+        elif on_error:
+            on_error(exc)
+        else:
+            self.show_error(explain(exc))
+
+    def _on_update_pct(self, percent):
+        if self.updating:
+            self.update_btn.configure(text="Đang tải %d%%" % percent)
+
+    def _on_log(self, entry):
+        self.add_log(entry["level"], entry["text"], entry["at"])
+
+    def _on_row(self, patch):
+        row = next((r for r in self.rows if r["id"] == patch["id"]), None)
+        if not row:
+            return
+        row.update(status=patch["status"], note=patch["note"], at=patch["at"])
+        self.tree.item(row["id"], values=self._values(row), tags=(row["status"],))
+        if row["status"] == "sending":
+            self.tree.see(row["id"])
+        self._render_counts()
+
+    def _on_progress(self, data):
+        if self.job_info:
+            self.job_info.update(data)
+            self._render_job()
+
+    def _on_done(self, data):
+        if self.job_info:
+            self.job_info.update(state=data["state"], sent=data["sent"], failed=data["failed"],
+                                 current=None, next_at=None, finished_at=data["at"])
+        self.job = None
+        self._render_job()
+        if data["state"] == "error" and data["message"]:
+            self.show_error(data["message"])
+
+    # ------------------------------------------------------------ thao tác
+    def reload_rows(self, silent=False):
+        if self.is_running():
+            return
+        cfg = self.cfg
+
+        def done(csv_text):
+            try:
+                self.rows = parse_recipients(csv_text, self.sent_log)
+            except MailerError as exc:
+                self.show_error(str(exc))
+                return
+            self._render_rows()
+            self.add_log("info", "Đã tải %d dòng từ danh sách." % len(self.rows))
+
+        def failed(exc):
+            self.rows = []
+            self._render_rows()
+            self.add_log("error", explain(exc))
+
+        # Lúc mở chương trình (silent) thì lỗi chỉ ghi vào nhật ký, không bật hộp thoại.
+        self.run_bg(lambda: fetch_csv(cfg), done, failed if silent else None)
+
+    def open_sheet(self):
+        url = sheet_url(self.cfg)
+        if url:
+            webbrowser.open(url)
+
+    def open_banner(self):
+        webbrowser.open(BANNER_FILE.as_uri())
+
+    def preview(self):
+        path = write_preview(self.current_template(), self.sample_row())
+        webbrowser.open(path.as_uri())
+
+    def reset_template(self):
+        if self.confirm("Khôi phục nội dung mẫu?",
+                        "Tiêu đề và nội dung đang soạn sẽ bị thay bằng mẫu ban đầu."):
+            self._fill_template(DEFAULT_TEMPLATE)
+            self._save_template()
+
+    def verify_smtp(self):
+        cfg = self.cfg
+        self.run_bg(lambda: close_smtp(open_smtp(cfg)),
+                    lambda _r: self.show_info("Kết nối mail", "Kết nối và đăng nhập máy chủ mail thành công."))
+
+    def send_test(self):
+        to = self.test_var.get().strip()
+        if not EMAIL_RE.match(to):
+            self.show_error("Nhập một địa chỉ email hợp lệ để nhận mail thử.")
+            return
+        cfg, tpl = self.cfg, self.current_template()
+        row = dict(self.sample_row(), email=to, emails=[to])
+
+        def work():
+            smtp = open_smtp(cfg)
+            try:
+                smtp.send_message(build_message(cfg, tpl, row))
+            finally:
+                close_smtp(smtp)
+
+        def done(_result):
+            self.add_log("info", "Đã gửi mail thử tới %s (mẫu công ty: %s)." % (to, row["company"]))
+            self.show_info("Gửi thử", "Đã gửi mail thử tới %s." % to)
+
+        self.run_bg(work, done)
+
+    def start_send(self):
+        if self.is_running() or self.busy:
+            return
+        tpl = self.current_template()
+        if not tpl["subject"].strip():
+            return self.show_error("Chưa nhập tiêu đề mail.")
+        if not tpl["body"].strip():
+            return self.show_error("Chưa nhập nội dung mail.")
+        dry = bool(self.dry_var.get())
+        if not dry and not smtp_ready(self.cfg):
+            return self.show_error("Chưa có mật khẩu SMTP — bấm «Cài đặt» để nhập, hoặc dùng Chạy thử.")
+        try:
+            delay = min(600, max(2, int(float(self.delay_var.get() or 20))))
+            limit = int(self.limit_var.get().strip() or 0)
+        except ValueError:
+            return self.show_error("Số giây nghỉ và số mail tối đa phải là số.")
+        self.delay_var.set(str(delay))
+
+        targets = [r for r in self.rows if r["status"] in SENDABLE]
+        if limit > 0:
+            targets = targets[:limit]
+        if not targets:
+            return self.show_error("Không còn địa chỉ nào cần gửi.")
+        if not dry and not self.confirm(
+                "Gửi thật %d mail?" % len(targets),
+                "Mail sẽ được gửi từ %s tới %d địa chỉ, cách nhau khoảng %d giây.\n\n"
+                "Mail đã gửi thì không thu hồi được." % (self.cfg["FROM_EMAIL"], len(targets), delay)):
+            return
+
+        self._save_template()
+        self.job_info = {"state": "running", "dry": dry, "total": len(targets), "sent": 0, "failed": 0,
+                         "current": None, "next_at": None, "finished_at": None}
+        self.add_log("info", "%s %d mail, cách nhau ~%d giây." % (
+            "Bắt đầu CHẠY THỬ" if dry else "Bắt đầu gửi", len(targets), delay))
+        self.job = SendJob(dict(self.cfg), tpl, [dict(r) for r in targets], delay, dry, self.sent_log,
+                           lambda kind, payload: self.events.put((kind, payload)))
+        self.job.start()
+        self._render_job()
+
+    def stop_send(self):
+        if self.is_running():
+            self.job.stop()
+            self.job_info["state"] = "stopping"
+            self.add_log("info", "Đã nhận lệnh dừng — sẽ dừng sau mail đang gửi.")
+            self._render_job()
+
+    def reset_log(self):
+        if self.is_running():
+            return
+        if not self.confirm("Xoá lịch sử đã gửi?",
+                            "Tool sẽ quên những địa chỉ đã gửi, nên lượt sau sẽ gửi lại cho tất cả.\n\n"
+                            "Chỉ dùng khi bắt đầu một đợt mail mới."):
+            return
+        self.sent_log.clear()
+        write_json(LOG_FILE, self.sent_log)
+        self.add_log("info", "Đã xoá lịch sử gửi.")
+        self.reload_rows()
+
+    # ------------------------------------------------------------ cập nhật
+    def check_update(self, manual=True):
+        """manual=False là lần tự kiểm tra lúc mở chương trình: không hiện hộp thoại nào."""
+        if self.updating or self.is_running():
+            return
+
+        def done(info):
+            if parse_version(info["version"]) <= parse_version(APP_VERSION):
+                if manual:
+                    self.show_info("Cập nhật", "Bạn đang dùng bản mới nhất (%s)." % APP_VERSION)
+                return
+            self.update_btn.configure(text="Cập nhật lên %s" % info["version"], style="Accent.TButton")
+            if manual:
+                self.offer_update(info)
+
+        self.run_bg(fetch_latest_release, done, None if manual else (lambda _exc: None))
+
+    def offer_update(self, info):
+        if not IS_WINDOWS_EXE:
+            return self.show_info("Cập nhật", (
+                "Đã có bản %s (đang dùng %s).\n\nNút tự cập nhật chỉ dùng cho bản .exe trên Windows. "
+                "Bản chạy từ mã nguồn thì lấy mã mới về là xong.") % (info["version"], APP_VERSION))
+        if self.is_running():
+            return self.show_error("Đang gửi — chờ xong rồi mới cập nhật.")
+        notes = info["notes"][:300]
+        if not self.confirm("Có bản mới %s" % info["version"], "Đang dùng bản %s.%s\n\n"
+                            "Tải về và khởi động lại chương trình ngay?" % (
+                                APP_VERSION, ("\n\nThay đổi: " + notes) if notes else "")):
+            return
+        if self.save_after:
+            self.after_cancel(self.save_after)
+            self._save_template()
+        self.updating = True
+        self.update_btn.configure(text="Đang tải 0%")
+        self._render_job()
+        _exe, new_path, _old = update_paths()
+
+        def work():
+            download_update(info, new_path, lambda pct: self.events.put(("update_pct", pct)))
+            apply_update(new_path)
+
+        def failed(exc):
+            self.updating = False
+            self.update_btn.configure(text="Cập nhật lên %s" % info["version"])
+            self._render_job()
+            self.show_error(explain(exc))
+
+        # Bản mới đã được mở; đóng bản này sau khi vòng xử lý sự kiện hiện tại kết thúc.
+        self.run_bg(work, lambda _result: self.after(50, self.destroy), failed)
+
+    def cleanup_after_update(self, tries=6):
+        """Xoá file bản cũ còn lại sau khi cập nhật; bản cũ có thể chưa thoát hẳn nên thử lại vài lần."""
+        _exe, new_path, old_path = update_paths()
+        pending = False
+        for path in (new_path, old_path):
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError:
+                pending = True
+        if pending and tries > 1:
+            self.after(3000, lambda: self.cleanup_after_update(tries - 1))
+
+    def open_settings(self):
+        if self.is_running():
+            return self.show_error("Đang gửi — chờ xong rồi mới đổi cài đặt.")
+        SettingsDialog(self)
+
+    def apply_settings(self, updates):
+        save_config(updates)
+        self.cfg = load_config()
+        self._render_config()
+        self._render_job()
+        self.reload_rows(silent=True)
+
+    def on_close(self):
+        if self.is_running():
+            if not self.confirm("Đang gửi mail", "Lượt gửi đang chạy. Dừng lại và thoát?"):
+                return
+            self.job.stop()
+        if self.save_after:
+            self.after_cancel(self.save_after)
+            self._save_template()
+        self.destroy()
+
+
+class SettingsDialog(tk.Toplevel):
+    FIELDS = (
+        ("SMTP_HOST", "Máy chủ SMTP", False),
+        ("SMTP_PORT", "Cổng (465 hoặc 587)", False),
+        ("SMTP_USER", "Tài khoản đăng nhập", False),
+        ("SMTP_PASS", "Mật khẩu hộp thư", True),
+        ("FROM_NAME", "Tên người gửi", False),
+        ("FROM_EMAIL", "Email người gửi", False),
+        ("SHEET", "Link Google Sheet", False),
+    )
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.app = app
+        self.title("Cài đặt")
+        self.configure(bg=BG)
+        self.resizable(False, False)
+        self.transient(app)
+
+        frame = ttk.Frame(self, padding=18)
+        frame.pack(fill="both", expand=True)
+        frame.columnconfigure(1, weight=1)
+        self.vars = {}
+        for i, (key, label, secret) in enumerate(self.FIELDS):
+            ttk.Label(frame, text=label).grid(row=i, column=0, sticky="w", pady=5, padx=(0, 12))
+            value = sheet_url(app.cfg) if key == "SHEET" else app.cfg.get(key, "")
+            var = tk.StringVar(value=value)
+            self.vars[key] = var
+            ttk.Entry(frame, textvariable=var, width=46, show="•" if secret else "").grid(
+                row=i, column=1, sticky="ew", pady=5)
+        ttk.Label(frame, style="Hint.TLabel", wraplength=470, justify="left", text=(
+            "Mật khẩu được lưu trong file .env cạnh chương trình, chỉ nằm trên máy này. "
+            "Sheet cần bật chia sẻ «Bất kỳ ai có đường liên kết đều xem được»."
+        )).grid(row=len(self.FIELDS), column=0, columnspan=2, sticky="w", pady=(8, 12))
+        buttons = ttk.Frame(frame)
+        buttons.grid(row=len(self.FIELDS) + 1, column=0, columnspan=2, sticky="e")
+        ttk.Button(buttons, text="Huỷ", command=self.destroy).pack(side="left", padx=8)
+        ttk.Button(buttons, text="Lưu", style="Primary.TButton", command=self.save).pack(side="left")
+        self.bind("<Escape>", lambda _e: self.destroy())
+        self.grab_set()
+
+    def save(self):
+        values = {key: var.get().strip() for key, var in self.vars.items()}
+        try:
+            if not values["SMTP_PORT"].isdigit():
+                raise MailerError("Cổng SMTP phải là số (465 hoặc 587).")
+            if not EMAIL_RE.match(values["FROM_EMAIL"]):
+                raise MailerError("Email người gửi không hợp lệ.")
+            sheet_id, gid = parse_sheet_link(values.pop("SHEET"))
+        except MailerError as exc:
+            messagebox.showerror("Cài đặt", str(exc), parent=self)
+            return
+        values["SMTP_PASS"] = self.vars["SMTP_PASS"].get()  # giữ nguyên khoảng trắng nếu có
+        values.update(SHEET_ID=sheet_id, SHEET_GID=gid)
+        self.destroy()
+        self.app.apply_settings(values)
+
+
+def self_test(report_path):
+    """Dùng khi build: mở thử cửa sổ, dựng 1 mail mẫu rồi thoát, ghi kết quả ra file."""
+    try:
+        app = App()
+        app.update_idletasks()
+        row = app.sample_row()
+        msg = build_message(app.cfg, app.current_template(), row)
+        parts = [part.get_content_type() for part in msg.walk()]
+        assert BANNER_FILE.exists(), "thiếu hình banner"
+        assert "image/jpeg" in parts and "text/html" in parts, parts
+        assert row["company"] in msg.get_body(("plain",)).get_content()
+        result = "OK version=%s tk=%s banner=%s" % (
+            APP_VERSION, app.tk.call("info", "patchlevel"), BANNER_FILE.stat().st_size)
+        app.destroy()
+        code = 0
+    except Exception:
+        import traceback
+        result, code = "FAIL\n" + traceback.format_exc(), 1
+    Path(report_path).write_text(result, encoding="utf-8")
+    return code
+
+
+def self_test_swap(report_path):
+    """Dùng khi build: thử đúng thao tác cập nhật — thay file đang chạy bằng *.new rồi mở bản mới.
+
+    Bản mới được mở với --self-test nên chính nó sẽ ghi báo cáo.
+    """
+    try:
+        _exe, new_path, _old = update_paths()
+        apply_update(new_path, ["--self-test", report_path])
+        return 0
+    except Exception:
+        import traceback
+        Path(report_path).write_text("FAIL swap\n" + traceback.format_exc(), encoding="utf-8")
+        return 1
+
+
+def main():
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:
+            pass
+    if len(sys.argv) >= 3 and sys.argv[1] == "--self-test":
+        sys.exit(self_test(sys.argv[2]))
+    if len(sys.argv) >= 3 and sys.argv[1] == "--self-test-swap":
+        sys.exit(self_test_swap(sys.argv[2]))
+    app = App()
+    if IS_WINDOWS_EXE:
+        app.after(1500, app.cleanup_after_update)
+        if UPDATE_REPO:
+            app.after(2500, lambda: app.check_update(manual=False))
+    app.mainloop()
+
+
+if __name__ == "__main__":
+    main()
