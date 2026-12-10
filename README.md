@@ -57,6 +57,8 @@ Vì vậy chỉ phải gửi file .exe cho mỗi người **một lần**; các 
    - Bấm chuột phải vào ảnh để **về cỡ gốc**, **rộng hết khung mail** hoặc **xoá ảnh**. Khi ảnh đang được chọn,
      phím Delete/Backspace cũng xoá ảnh.
    - Ô soạn tượng trưng cho khung mail rộng 650px: ảnh rộng hết ô soạn tức là rộng hết khung mail (tối đa 650px).
+     Khi gửi, cả chữ lẫn ảnh nằm trong một cột rộng 650px (kể cả trong Outlook), nên ảnh kéo hết ô soạn sẽ rộng
+     bằng đúng phần chữ của mail.
      Ảnh rộng hơn 1300px được tự thu nhỏ khi chèn.
 3. Bấm **Xem trước mail** (mở trong trình duyệt), sau đó **Gửi thử** tới email của bạn để kiểm tra.
 4. Bấm **Bắt đầu gửi** và theo dõi tiến trình. Có thể bấm **Dừng** bất cứ lúc nào; lần sau tool gửi tiếp những địa chỉ chưa gửi.

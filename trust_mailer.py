@@ -57,7 +57,8 @@ if not BANNER_FILE.exists():
 BANNER_REF = "@banner"                      # tên ảnh đặc biệt trỏ tới hình banner đi kèm
 IMAGES_DIR = DATA_DIR / "images"            # nơi lưu các ảnh người dùng chèn vào nội dung
 IMAGE_TYPES = {".jpg": "jpeg", ".jpeg": "jpeg", ".png": "png", ".gif": "gif"}
-MAIL_IMAGE_WIDTH = 650                      # bề rộng hiển thị tối đa của ảnh trong mail
+MAIL_IMAGE_WIDTH = 650                      # bề rộng cột nội dung mail = bề rộng tối đa của ảnh
+MAIL_FONT = "font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:1.6;color:#1a1a1a"
 MIN_IMAGE_WIDTH = 16                        # bề rộng nhỏ nhất khi kéo thu ảnh
 MAX_STORED_WIDTH = 1300                     # ảnh rộng hơn mức này được thu nhỏ khi chèn
 
@@ -591,8 +592,30 @@ def render_html(doc, row, src_for):
         if item.get("u"):
             chunk = "<u>%s</u>" % chunk
         parts.append(chunk)
-    return ('<div style="font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:1.6;color:#1a1a1a">'
-            + "".join(parts) + "</div>")
+    # Nội dung nằm trong một cột rộng đúng 650px, bằng bề rộng lớn nhất của ảnh: ảnh kéo hết ô soạn
+    # thì cũng rộng hết phần nội dung mail. Outlook (Windows) bỏ qua max-width nên cần thêm một bảng
+    # có bề rộng cố định, chỉ Outlook đọc ([if mso]); các trình mail khác dùng thẻ div co giãn được.
+    return ('<!--[if mso]><table role="presentation" cellpadding="0" cellspacing="0" border="0" '
+            'width="%(w)d" style="width:%(w)dpx"><tr><td style="%(font)s"><![endif]-->'
+            '<div style="max-width:%(w)dpx;%(font)s">%(body)s</div>'
+            '<!--[if mso]></td></tr></table><![endif]-->'
+            % {"w": MAIL_IMAGE_WIDTH, "font": MAIL_FONT, "body": "".join(parts)})
+
+
+def mail_document(html, subject):
+    """Bọc nội dung thành trang HTML hoàn chỉnh để gửi đi.
+
+    Phần OfficeDocumentSettings giúp Outlook trên màn hình phóng to (125%, 150%…) phóng cả chữ,
+    bảng và ảnh theo cùng một tỉ lệ, để ảnh và cột nội dung luôn khớp nhau.
+    """
+    return ('<!DOCTYPE html>\n<html xmlns="http://www.w3.org/1999/xhtml" '
+            'xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office">\n'
+            '<head>\n<meta http-equiv="Content-Type" content="text/html; charset=utf-8">\n'
+            '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+            '<title>%s</title>\n'
+            '<!--[if gte mso 9]><xml><o:OfficeDocumentSettings><o:AllowPNG/>'
+            '<o:PixelsPerInch>96</o:PixelsPerInch></o:OfficeDocumentSettings></xml><![endif]-->\n'
+            '</head>\n<body>\n%s\n</body>\n</html>\n' % (escape_html(subject), html))
 
 
 def render_subject(tpl, row):
@@ -603,7 +626,8 @@ def build_message(cfg, tpl, row):
     doc = tpl["doc"]
     images = doc_images(doc)
     cids = {key: "img%d@trust-mailer" % (n + 1) for n, key in enumerate(images)}
-    html = render_html(doc, row, lambda ref, width: "cid:" + cids[(ref, width)])
+    html = mail_document(render_html(doc, row, lambda ref, width: "cid:" + cids[(ref, width)]),
+                         render_subject(tpl, row))
     msg = EmailMessage()
     msg["From"] = formataddr((cfg["FROM_NAME"], cfg["FROM_EMAIL"]))
     msg["To"] = ", ".join(row["emails"])
