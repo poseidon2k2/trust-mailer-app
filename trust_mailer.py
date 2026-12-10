@@ -5,7 +5,9 @@ Chạy:  python3 trust_mailer.py
 Chỉ dùng thư viện có sẵn của Python, không cần cài thêm gì.
 """
 
+import base64
 import csv
+import functools
 import hashlib
 import io
 import json
@@ -16,8 +18,10 @@ import re
 import smtplib
 import socket
 import ssl
+import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -50,7 +54,12 @@ PREVIEW_FILE = DATA_DIR / "preview.html"
 BANNER_FILE = ROOT / "assets" / "banner.jpg"
 if not BANNER_FILE.exists():
     BANNER_FILE = BUNDLE_DIR / "assets" / "banner.jpg"
-BANNER_CID = "banner@trust-mailer"
+BANNER_REF = "@banner"                      # tên ảnh đặc biệt trỏ tới hình banner đi kèm
+IMAGES_DIR = DATA_DIR / "images"            # nơi lưu các ảnh người dùng chèn vào nội dung
+IMAGE_TYPES = {".jpg": "jpeg", ".jpeg": "jpeg", ".png": "png", ".gif": "gif"}
+MAIL_IMAGE_WIDTH = 650                      # bề rộng hiển thị tối đa của ảnh trong mail
+MAX_STORED_WIDTH = 1300                     # ảnh rộng hơn mức này được thu nhỏ khi chèn
+EDITOR_IMAGE_WIDTH = 360                    # bề rộng ảnh hiển thị trong trình soạn thảo
 
 CONFIG_DEFAULTS = {
     "SMTP_HOST": "pro02.emailserver.vn",
@@ -64,9 +73,9 @@ CONFIG_DEFAULTS = {
     "LOCAL_CSV": "",
 }
 
-DEFAULT_TEMPLATE = {
-    "subject": "Join Trust Logistics Network – More Connections, Bigger Opportunities",
-    "body": """Greetings to {{Company}},
+DEFAULT_SUBJECT = "Join Trust Logistics Network – More Connections, Bigger Opportunities"
+# Nội dung mẫu: **...** là chữ đậm; hình banner được chèn ở cuối (xem legacy_to_doc).
+DEFAULT_BODY = """Greetings to {{Company}},
 
 Are you looking to expand your international business network, connect with reliable logistics partners, and unlock new business opportunities worldwide?
 Join Trust Logistics Network and become part of a growing community of logistics professionals across 20+ countries worldwide.
@@ -94,9 +103,7 @@ Da Nang R.O.: 10th Floor, ACB Building, 218 Bach Dang Street, Hai Chau Ward, Da 
 Tel : (+84-28) 62813317
 Mobile phone: +84 974 881 705
 Email: info@trustnetwork.vn
-https://trustnetwork.vn/""",
-    "attachBanner": True,
-}
+https://trustnetwork.vn/"""
 
 STATUS_LABEL = {
     "pending": "Chờ gửi",
@@ -308,46 +315,261 @@ def escape_html(text):
 
 def text_to_html(text):
     h = escape_html(text)
-    h = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", h)
     h = re.sub(r"(https?://[^\s<]*[^\s<.,;:!?)])", r'<a href="\1" style="color:#0b4ea2">\1</a>', h)
     h = re.sub(r"(^|[\s:(])([a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,})",
                r'\1<a href="mailto:\2" style="color:#0b4ea2">\2</a>', h, flags=re.I | re.M)
     return h.replace("\t", "&nbsp;&nbsp;&nbsp;").replace("\r\n", "\n").replace("\n", "<br>\n")
 
 
-def render(tpl, row, banner_src):
-    """Trả về (subject, text, html, with_banner) cho một người nhận."""
-    subject = re.sub(r"[\r\n]+", " ", fill(tpl["subject"], row)).strip()
-    body = fill(tpl["body"], row)
-    with_banner = bool(tpl.get("attachBanner")) and BANNER_FILE.exists()
-    html = ('<div style="font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:1.6;color:#1a1a1a">'
-            + text_to_html(body))
+# ---------------------------------------------------------------------- tài liệu soạn thảo
+#
+# Nội dung mail là một danh sách các mẩu ("doc"), theo đúng thứ tự xuất hiện:
+#   {"text": "...", "b": True, "i": True, "u": True}   đoạn chữ, kèm định dạng nếu có
+#   {"image": "<tên ảnh>"}                             một ảnh chèn tại vị trí đó
+# Tên ảnh là tên file trong data/images, riêng "@banner" là hình banner đi kèm chương trình.
+
+def legacy_to_doc(body, with_banner=True):
+    """Chuyển nội dung kiểu cũ (chữ thuần, **đậm**, banner ở cuối) sang doc."""
+    doc = []
+    for n, piece in enumerate(re.split(r"\*\*(.+?)\*\*", str(body))):
+        if piece:
+            doc.append({"text": piece, "b": True} if n % 2 else {"text": piece})
     if with_banner:
-        html += ('<br><br><img src="%s" alt="Trust Logistics Network" width="650" '
-                 'style="display:block;max-width:100%%;height:auto;border:0">' % banner_src)
-    html += "</div>"
-    return subject, re.sub(r"\*\*(.+?)\*\*", r"\1", body), html, with_banner
+        doc.append({"text": "\n\n"})
+        doc.append({"image": BANNER_REF})
+    return normalize_doc(doc)
+
+
+def normalize_doc(doc):
+    """Giữ lại những mẩu hợp lệ và gộp các đoạn chữ liền nhau có cùng định dạng."""
+    clean = []
+    for item in doc if isinstance(doc, list) else []:
+        if not isinstance(item, dict):
+            continue
+        if isinstance(item.get("image"), str) and item["image"]:
+            clean.append({"image": item["image"]})
+        elif isinstance(item.get("text"), str) and item["text"]:
+            piece = {"text": item["text"]}
+            for flag in "biu":
+                if item.get(flag):
+                    piece[flag] = True
+            last = clean[-1] if clean else None
+            if last and "text" in last and all(bool(last.get(f)) == bool(piece.get(f)) for f in "biu"):
+                last["text"] += piece["text"]
+            else:
+                clean.append(piece)
+    return clean
+
+
+def default_template():
+    return {"subject": DEFAULT_SUBJECT, "doc": legacy_to_doc(DEFAULT_BODY)}
+
+
+def load_template():
+    saved = read_json(TEMPLATE_FILE, {})
+    if not isinstance(saved, dict):
+        saved = {}
+    template = default_template()
+    if isinstance(saved.get("subject"), str):
+        template["subject"] = saved["subject"]
+    if isinstance(saved.get("doc"), list):
+        template["doc"] = normalize_doc(saved["doc"])
+    elif isinstance(saved.get("body"), str):          # file lưu từ bản cũ
+        template["doc"] = legacy_to_doc(saved["body"], saved.get("attachBanner", True))
+    return template
+
+
+def resolve_image(ref):
+    if ref == BANNER_REF:
+        return BANNER_FILE
+    return IMAGES_DIR / Path(str(ref)).name     # chỉ lấy tên file, không cho trỏ ra ngoài thư mục
+
+
+def doc_images(doc):
+    """Tên các ảnh đang dùng (mỗi ảnh một lần, bỏ ảnh đã mất file), theo thứ tự xuất hiện."""
+    refs = []
+    for item in doc:
+        ref = item.get("image")
+        if ref and ref not in refs and resolve_image(ref).is_file():
+            refs.append(ref)
+    return refs
+
+
+def doc_text(doc, row=None):
+    text = "".join(item.get("text", "") for item in doc)
+    return fill(text, row) if row else text
+
+
+def image_size(source):
+    """Đọc (rộng, cao) từ phần đầu file PNG / GIF / JPEG; (0, 0) nếu không phải ảnh hợp lệ."""
+    data = source if isinstance(source, bytes) else _read_image_bytes(str(source))
+    if data[:8] == b"\x89PNG\r\n\x1a\n" and len(data) >= 24:
+        return struct.unpack(">II", data[16:24])
+    if data[:6] in (b"GIF87a", b"GIF89a") and len(data) >= 10:
+        return struct.unpack("<HH", data[6:10])
+    if data[:2] == b"\xff\xd8":
+        i = 2
+        while i + 9 < len(data):
+            if data[i] != 0xFF:
+                i += 1
+                continue
+            marker = data[i + 1]
+            if marker == 0xFF:
+                i += 1
+            elif marker in (0x01, 0xD8) or 0xD0 <= marker <= 0xD7:
+                i += 2
+            elif 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+                height, width = struct.unpack(">HH", data[i + 5:i + 9])
+                return width, height
+            else:
+                i += 2 + struct.unpack(">H", data[i + 2:i + 4])[0]
+    return 0, 0
+
+
+@functools.lru_cache(maxsize=64)
+def _read_image_bytes(path):
+    try:
+        return Path(path).read_bytes()
+    except OSError:
+        return b""
+
+
+def image_engine():
+    """Công cụ dùng để thu nhỏ / chuyển định dạng ảnh: 'pillow', 'sips' (macOS) hoặc 'none'."""
+    try:
+        import PIL.Image  # noqa: F401
+        return "pillow"
+    except ImportError:
+        pass
+    if sys.platform == "darwin" and Path("/usr/bin/sips").exists():
+        return "sips"
+    return "none"
+
+
+def _resize_image(data, ext, max_width, as_png=False):
+    """Thu ảnh về bề rộng tối đa `max_width`. Trả về (bytes, đuôi file) hoặc None nếu không làm được."""
+    engine = image_engine()
+    if engine == "pillow":
+        try:
+            from PIL import Image, ImageOps
+            with Image.open(io.BytesIO(data)) as im:
+                im = ImageOps.exif_transpose(im)
+                if im.width > max_width:
+                    im = im.resize((max_width, max(1, round(im.height * max_width / im.width))),
+                                   Image.LANCZOS)
+                out = io.BytesIO()
+                if as_png or ext == ".png":
+                    im.convert("RGBA" if "A" in im.getbands() or im.mode == "P" else "RGB").save(out, "PNG")
+                    return out.getvalue(), ".png"
+                im.convert("RGB").save(out, "JPEG", quality=85, optimize=True)
+                return out.getvalue(), ".jpg"
+        except Exception:
+            return None
+    if engine == "sips":
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / ("in" + ext)
+            dst = Path(tmp) / ("out" + (".png" if as_png else ext))
+            src.write_bytes(data)
+            cmd = ["/usr/bin/sips"]
+            if as_png:
+                cmd += ["-s", "format", "png"]
+            if image_size(data)[0] > max_width:
+                cmd += ["--resampleWidth", str(max_width)]
+            if len(cmd) == 1:
+                return data, ext
+            result = subprocess.run(cmd + [str(src), "--out", str(dst)], capture_output=True)
+            if result.returncode == 0 and dst.exists():
+                return dst.read_bytes(), dst.suffix
+    return None
+
+
+def thumbnail_png(path, max_width):
+    """Ảnh thu nhỏ dạng PNG để hiện trong trình soạn thảo (tkinter không tự đọc được JPEG)."""
+    data = _read_image_bytes(str(path))
+    result = _resize_image(data, Path(path).suffix.lower(), max_width, as_png=True) if data else None
+    return result[0] if result else None
+
+
+def import_image(source):
+    """Chép ảnh người dùng chọn vào data/images (thu nhỏ nếu quá rộng), trả về tên ảnh."""
+    source = Path(source)
+    ext = source.suffix.lower()
+    if ext not in IMAGE_TYPES:
+        raise MailerError("Chỉ chèn được ảnh JPG, PNG hoặc GIF.")
+    try:
+        data = source.read_bytes()
+    except OSError:
+        raise MailerError("Không đọc được file ảnh.")
+    width, _height = image_size(data)
+    if not width:
+        raise MailerError("File này không phải ảnh JPG, PNG hoặc GIF hợp lệ.")
+    if width > MAX_STORED_WIDTH and ext != ".gif":     # GIF có thể là ảnh động, giữ nguyên
+        smaller = _resize_image(data, ext, MAX_STORED_WIDTH)
+        if smaller:
+            data, ext = smaller
+    name = hashlib.sha1(data).hexdigest()[:12] + (".jpg" if ext == ".jpeg" else ext)
+    IMAGES_DIR.mkdir(parents=True, exist_ok=True)
+    target = IMAGES_DIR / name
+    if not target.exists():
+        target.write_bytes(data)
+    return name
+
+
+def render_html(doc, row, src_for):
+    """HTML của nội dung mail; src_for(tên ảnh) trả về địa chỉ ảnh (cid: khi gửi, file: khi xem trước)."""
+    parts = []
+    for item in doc:
+        ref = item.get("image")
+        if ref:
+            path = resolve_image(ref)
+            if path.is_file():
+                width = min(image_size(path)[0] or MAIL_IMAGE_WIDTH, MAIL_IMAGE_WIDTH)
+                parts.append('<img src="%s" width="%d" alt="" style="max-width:100%%;height:auto;'
+                             'border:0;vertical-align:middle">' % (src_for(ref), width))
+            continue
+        chunk = text_to_html(fill(item.get("text", ""), row))
+        if item.get("b"):
+            chunk = "<strong>%s</strong>" % chunk
+        if item.get("i"):
+            chunk = "<em>%s</em>" % chunk
+        if item.get("u"):
+            chunk = "<u>%s</u>" % chunk
+        parts.append(chunk)
+    return ('<div style="font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:1.6;color:#1a1a1a">'
+            + "".join(parts) + "</div>")
+
+
+def render_subject(tpl, row):
+    return re.sub(r"[\r\n]+", " ", fill(tpl["subject"], row)).strip()
 
 
 def build_message(cfg, tpl, row):
-    subject, text, html, with_banner = render(tpl, row, "cid:" + BANNER_CID)
+    doc = tpl["doc"]
+    refs = doc_images(doc)
+    cids = {ref: "img%d@trust-mailer" % (n + 1) for n, ref in enumerate(refs)}
+    html = render_html(doc, row, lambda ref: "cid:" + cids[ref])
     msg = EmailMessage()
     msg["From"] = formataddr((cfg["FROM_NAME"], cfg["FROM_EMAIL"]))
     msg["To"] = ", ".join(row["emails"])
-    msg["Subject"] = subject
+    msg["Subject"] = render_subject(tpl, row)
     msg["Date"] = formatdate(localtime=True)
     msg["Message-ID"] = make_msgid(domain=cfg["FROM_EMAIL"].rsplit("@", 1)[-1])
-    msg.set_content(text, cte="quoted-printable")
+    msg.set_content(doc_text(doc, row) or " ", cte="quoted-printable")
     msg.add_alternative(html, subtype="html", cte="quoted-printable")
-    if with_banner:
-        msg.get_payload()[1].add_related(
-            BANNER_FILE.read_bytes(), maintype="image", subtype="jpeg",
-            cid="<%s>" % BANNER_CID, filename="trust-logistics-network.jpg", disposition="inline")
+    html_part = msg.get_payload()[1]
+    for n, ref in enumerate(refs):
+        path = resolve_image(ref)
+        ext = path.suffix.lower()
+        name = "trust-logistics-network.jpg" if ref == BANNER_REF else "image-%d%s" % (n + 1, ext)
+        html_part.add_related(
+            path.read_bytes(), maintype="image", subtype=IMAGE_TYPES.get(ext, "jpeg"),
+            cid="<%s>" % cids[ref], filename=name, disposition="inline")
     return msg
 
 
 def write_preview(tpl, row):
-    subject, _text, html, _ = render(tpl, row, BANNER_FILE.as_uri())
+    subject = render_subject(tpl, row)
+    html = render_html(tpl["doc"], row, lambda ref: resolve_image(ref).as_uri())
     page = (
         '<!doctype html><html lang="vi"><meta charset="utf-8"><title>Xem trước mail</title>'
         '<body style="margin:0;background:#eef1f6;font-family:Arial,Helvetica,sans-serif">'
@@ -646,7 +868,7 @@ def apply_update(new_path, extra_args=(), exe=None, launch=True):
 
 import tkinter as tk  # noqa: E402
 from tkinter import font as tkfont  # noqa: E402
-from tkinter import messagebox, ttk  # noqa: E402
+from tkinter import filedialog, messagebox, ttk  # noqa: E402
 
 NAVY, NAVY_DEEP, RED = "#0b2f6b", "#082250", "#d4202c"
 INK, MUTED, BG, LINE = "#152033", "#5d6b82", "#f3f5f9", "#c9d2df"
@@ -677,8 +899,7 @@ class App(tk.Tk):
 
         self.cfg = load_config()
         self.sent_log = read_json(LOG_FILE, {})
-        self.template = dict(DEFAULT_TEMPLATE)
-        self.template.update(read_json(TEMPLATE_FILE, {}))
+        self.template = load_template()
         self.rows = []
         self.job = None            # SendJob đang chạy
         self.job_info = None       # số liệu hiển thị của lượt gần nhất
@@ -722,6 +943,7 @@ class App(tk.Tk):
         s.configure("TEntry", fieldbackground="#ffffff", padding=5)
         s.configure("TSpinbox", fieldbackground="#ffffff", padding=5, arrowsize=14)
         s.configure("TButton", padding=(12, 6), background="#ffffff")
+        s.configure("Tool.TButton", padding=(8, 4))
         s.map("TButton", background=[("disabled", "#eceff4"), ("active", "#e9eef6")],
               foreground=[("disabled", "#9aa3b2")])
         for name, color, hover in (("Primary", NAVY, NAVY_DEEP), ("Danger", RED, "#b51a25")):
@@ -780,33 +1002,62 @@ class App(tk.Tk):
         ttk.Entry(left, textvariable=self.subject_var).grid(row=1, column=0, sticky="ew", pady=(4, 10))
 
         ttk.Label(left, text="Nội dung", style="Bold.TLabel").grid(row=2, column=0, sticky="w")
-        text_box = ttk.Frame(left)
-        text_box.grid(row=3, column=0, sticky="nsew", pady=(4, 6))
-        text_box.columnconfigure(0, weight=1)
-        text_box.rowconfigure(0, weight=1)
-        self.body_text = tk.Text(text_box, wrap="word", undo=True, height=8, width=20, bg="#ffffff", fg=INK,
+
+        # Trình soạn thảo: thanh công cụ + ô soạn có định dạng và ảnh chèn tại chỗ.
+        editor = ttk.Frame(left)
+        editor.grid(row=3, column=0, sticky="nsew", pady=(4, 6))
+        editor.columnconfigure(0, weight=1)
+        editor.rowconfigure(1, weight=1)
+
+        base_font = tkfont.nametofont("TkTextFont")
+        self.editor_fonts = {"b": base_font.copy(), "i": base_font.copy(), "bi": base_font.copy(),
+                             "u": base_font.copy()}
+        self.editor_fonts["b"].configure(weight="bold")
+        self.editor_fonts["i"].configure(slant="italic")
+        self.editor_fonts["bi"].configure(weight="bold", slant="italic")
+        self.editor_fonts["u"].configure(underline=True)
+
+        tools = ttk.Frame(editor)
+        tools.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 4))
+        for label, flag in (("B", "b"), ("I", "i"), ("U", "u")):
+            style = "Tool%s.TButton" % flag.upper()
+            ttk.Style(self).configure(style, font=self.editor_fonts[flag], padding=(4, 4))
+            ttk.Button(tools, text=label, width=3, style=style, takefocus=False,
+                       command=lambda f=flag: self.toggle_format(f)).pack(side="left", padx=(0, 4))
+        ttk.Separator(tools, orient="vertical").pack(side="left", fill="y", padx=6, pady=2)
+        ttk.Button(tools, text="Chèn ảnh…", takefocus=False, style="Tool.TButton",
+                   command=self.insert_image).pack(side="left", padx=(0, 4))
+        ttk.Button(tools, text="Chèn {{Company}}", takefocus=False, style="Tool.TButton",
+                   command=self.insert_company).pack(side="left")
+
+        self.body_text = tk.Text(editor, wrap="word", undo=True, height=8, width=20, bg="#ffffff", fg=INK,
                                  insertbackground=INK, relief="solid", bd=1, highlightthickness=0,
-                                 padx=8, pady=8, spacing1=1, spacing3=1,
-                                 font=tkfont.nametofont("TkTextFont"))
-        self.body_text.grid(row=0, column=0, sticky="nsew")
-        scroll = ttk.Scrollbar(text_box, command=self.body_text.yview)
-        scroll.grid(row=0, column=1, sticky="ns")
+                                 padx=8, pady=8, spacing1=1, spacing3=1, font=base_font,
+                                 selectbackground="#bcd4f6", selectforeground=INK,
+                                 inactiveselectbackground="#d6e3f7")
+        self.body_text.grid(row=1, column=0, sticky="nsew")
+        scroll = ttk.Scrollbar(editor, command=self.body_text.yview)
+        scroll.grid(row=1, column=1, sticky="ns")
         self.body_text.configure(yscrollcommand=scroll.set)
+        self.body_text.tag_configure("b", font=self.editor_fonts["b"])
+        self.body_text.tag_configure("i", font=self.editor_fonts["i"])
+        self.body_text.tag_configure("bi", font=self.editor_fonts["bi"])   # chỗ vừa đậm vừa nghiêng
+        self.body_text.tag_configure("u", underline=True)
+        self.body_text.tag_raise("bi")
+        self.body_text.tag_raise("sel")
         self.body_text.bind("<<Modified>>", self._on_body_modified)
+        modifier = "Command" if sys.platform == "darwin" else "Control"
+        for key, flag in (("b", "b"), ("i", "i"), ("u", "u")):
+            self.body_text.bind("<%s-%s>" % (modifier, key), lambda _e, f=flag: self.toggle_format(f) or "break")
+        self.editor_images = {}     # tên ảnh trong ô soạn -> (tên ảnh lưu trong doc, PhotoImage)
 
         ttk.Label(left, style="Hint.TLabel", wraplength=480, justify="left", text=(
             "{{Company}} sẽ được thay bằng tên công ty của từng dòng trong sheet. "
-            "Bọc chữ trong **hai dấu sao** để in đậm. Link và email tự thành liên kết."
+            "Bôi đen chữ rồi bấm B / I / U để định dạng. Đặt con trỏ vào chỗ cần rồi bấm «Chèn ảnh…»; "
+            "xoá ảnh bằng phím Backspace như xoá một ký tự."
         )).grid(row=4, column=0, sticky="w")
-
-        banner = ttk.Frame(left)
-        banner.grid(row=5, column=0, sticky="ew", pady=(10, 0))
-        self.banner_var = tk.BooleanVar(value=True)
-        self.banner_check = ttk.Checkbutton(banner, text="Chèn hình banner vào cuối mail",
-                                            variable=self.banner_var, command=self._queue_save)
-        self.banner_check.pack(side="left")
-        self.banner_btn = ttk.Button(banner, text="Xem hình", command=self.open_banner)
-        self.banner_btn.pack(side="left", padx=10)
+        self.images_label = ttk.Label(left, style="Hint.TLabel")
+        self.images_label.grid(row=5, column=0, sticky="w", pady=(2, 0))
 
         actions = ttk.Frame(left)
         actions.grid(row=6, column=0, sticky="ew", pady=(10, 0))
@@ -944,17 +1195,137 @@ class App(tk.Tk):
         return self.job is not None and self.job.is_alive()
 
     def current_template(self):
-        return {"subject": self.subject_var.get(),
-                "body": self.body_text.get("1.0", "end-1c"),
-                "attachBanner": bool(self.banner_var.get())}
+        return {"subject": self.subject_var.get(), "doc": self.get_doc()}
 
     def _fill_template(self, tpl):
         self.subject_var.set(tpl["subject"])
-        self.body_text.delete("1.0", "end")
-        self.body_text.insert("1.0", tpl["body"])
-        self.body_text.edit_reset()
-        self.body_text.edit_modified(False)
-        self.banner_var.set(bool(tpl.get("attachBanner")))
+        self.set_doc(tpl["doc"])
+        self._render_images_info(tpl["doc"])
+
+    # ------------------------------------------------------------ trình soạn thảo
+    def get_doc(self):
+        """Đọc ô soạn thành doc: các đoạn chữ kèm định dạng và ảnh, theo đúng thứ tự."""
+        doc, active = [], set()
+        for kind, value, _index in self.body_text.dump("1.0", "end-1c", text=True, tag=True, image=True):
+            if kind == "tagon":
+                active.add(value)
+            elif kind == "tagoff":
+                active.discard(value)
+            elif kind == "text":
+                piece = {"text": value}
+                for flag in "biu":
+                    if flag in active:
+                        piece[flag] = True
+                doc.append(piece)
+            elif kind == "image" and value in self.editor_images:
+                doc.append({"image": self.editor_images[value][0]})
+        return normalize_doc(doc)
+
+    def set_doc(self, doc):
+        text = self.body_text
+        text.delete("1.0", "end")
+        self.editor_images.clear()
+        for item in doc:
+            if "image" in item:
+                self._embed_image("end-1c", item["image"])
+            else:
+                text.insert("end-1c", item["text"], tuple(f for f in "biu" if item.get(f)))
+        self._sync_bold_italic()
+        text.edit_reset()
+        text.edit_modified(False)
+
+    def _photo_for(self, path):
+        """Ảnh thu nhỏ để hiện trong ô soạn; nếu không chuyển được thì hiện một ô xám giữ chỗ."""
+        png = thumbnail_png(path, EDITOR_IMAGE_WIDTH)
+        if png:
+            return tk.PhotoImage(master=self, data=base64.b64encode(png))
+        if path.suffix.lower() in (".png", ".gif"):
+            try:
+                photo = tk.PhotoImage(master=self, file=str(path))
+                factor = -(-photo.width() // EDITOR_IMAGE_WIDTH)     # chia làm tròn lên
+                return photo.subsample(factor) if factor > 1 else photo
+            except tk.TclError:
+                pass
+        photo = tk.PhotoImage(master=self, width=220, height=70)
+        photo.put("#c9d2df", to=(0, 0, 220, 70))
+        return photo
+
+    def _embed_image(self, index, ref):
+        path = resolve_image(ref)
+        if not path.is_file():
+            return False
+        photo = self._photo_for(path)
+        name = self.body_text.image_create(index, image=photo, padx=2, pady=3)
+        self.editor_images[name] = (ref, photo)
+        return True
+
+    def insert_image_file(self, path, index="insert"):
+        """Chèn ảnh từ file vào vị trí `index` (mặc định là chỗ con trỏ)."""
+        ref = import_image(path)
+        self._embed_image(index, ref)
+        self._queue_save()
+        return ref
+
+    def insert_image(self):
+        path = filedialog.askopenfilename(
+            parent=self, title="Chọn ảnh để chèn",
+            filetypes=[("Ảnh JPG, PNG, GIF", "*.jpg *.jpeg *.png *.gif")])
+        if not path:
+            return
+        try:
+            self.insert_image_file(path)
+        except MailerError as exc:
+            self.show_error(str(exc))
+        self.body_text.focus_set()
+
+    def insert_company(self):
+        self.body_text.insert("insert", "{{Company}}")
+        self.body_text.focus_set()
+
+    def _tag_ranges(self, tag):
+        ranges = [str(i) for i in self.body_text.tag_ranges(tag)]
+        return list(zip(ranges[0::2], ranges[1::2]))
+
+    def toggle_format(self, flag):
+        """Bật/tắt đậm (b), nghiêng (i), gạch chân (u) cho vùng bôi đen, hoặc cho từ tại con trỏ."""
+        text = self.body_text
+        try:
+            first, last = text.index("sel.first"), text.index("sel.last")
+        except tk.TclError:
+            first, last = text.index("insert wordstart"), text.index("insert wordend")
+        if text.compare(first, ">=", last):
+            return
+        covered = any(text.compare(start, "<=", first) and text.compare(end, ">=", last)
+                      for start, end in self._tag_ranges(flag))
+        if covered:
+            text.tag_remove(flag, first, last)
+        else:
+            text.tag_add(flag, first, last)
+        self._sync_bold_italic()
+        self._queue_save()
+
+    def _sync_bold_italic(self):
+        """Chỗ vừa đậm vừa nghiêng cần một phông riêng, vì mỗi tag chỉ mang được một phông."""
+        text = self.body_text
+        text.tag_remove("bi", "1.0", "end")
+        for b_start, b_end in self._tag_ranges("b"):
+            for i_start, i_end in self._tag_ranges("i"):
+                start = b_start if text.compare(b_start, ">=", i_start) else i_start
+                end = b_end if text.compare(b_end, "<=", i_end) else i_end
+                if text.compare(start, "<", end):
+                    text.tag_add("bi", start, end)
+
+    def _render_images_info(self, doc):
+        refs = doc_images(doc)
+        if not refs:
+            self.images_label.configure(text="Chưa có ảnh nào trong nội dung.", foreground=MUTED)
+            return
+        total = sum(resolve_image(ref).stat().st_size for ref in refs)
+        heavy = total > 1500 * 1024
+        note = " — khá nặng, nên dùng ảnh nhỏ hơn" if heavy else ""
+        self.images_label.configure(
+            text="Ảnh trong mỗi mail: %d ảnh, %d KB%s" % (len(refs), round(total / 1024), note),
+            foreground="#b3261e" if heavy else MUTED)
 
     def _on_body_modified(self, _event=None):
         if self.body_text.edit_modified():
@@ -969,6 +1340,7 @@ class App(tk.Tk):
     def _save_template(self):
         self.save_after = None
         self.template = self.current_template()
+        self._render_images_info(self.template["doc"])
         try:
             write_json(TEMPLATE_FILE, self.template)
         except OSError:
@@ -1012,9 +1384,6 @@ class App(tk.Tk):
         ready = smtp_ready(cfg)
         self.smtp_label.configure(text="● Đã có thông tin SMTP" if ready else "● Chưa có mật khẩu SMTP",
                                   fg="#6ee7a8" if ready else "#ffc24a")
-        has_banner = BANNER_FILE.exists()
-        self.banner_check.configure(state="normal" if has_banner else "disabled")
-        self.banner_btn.configure(state="normal" if has_banner else "disabled")
         if not ready:
             self.dry_var.set(True)
 
@@ -1185,9 +1554,6 @@ class App(tk.Tk):
         if url:
             webbrowser.open(url)
 
-    def open_banner(self):
-        webbrowser.open(BANNER_FILE.as_uri())
-
     def preview(self):
         path = write_preview(self.current_template(), self.sample_row())
         webbrowser.open(path.as_uri())
@@ -1195,7 +1561,7 @@ class App(tk.Tk):
     def reset_template(self):
         if self.confirm("Khôi phục nội dung mẫu?",
                         "Tiêu đề và nội dung đang soạn sẽ bị thay bằng mẫu ban đầu."):
-            self._fill_template(DEFAULT_TEMPLATE)
+            self._fill_template(default_template())
             self._save_template()
 
     def verify_smtp(self):
@@ -1230,7 +1596,7 @@ class App(tk.Tk):
         tpl = self.current_template()
         if not tpl["subject"].strip():
             return self.show_error("Chưa nhập tiêu đề mail.")
-        if not tpl["body"].strip():
+        if not doc_text(tpl["doc"]).strip() and not doc_images(tpl["doc"]):
             return self.show_error("Chưa nhập nội dung mail.")
         dry = bool(self.dry_var.get())
         if not dry and not smtp_ready(self.cfg):
@@ -1433,13 +1799,17 @@ def self_test(report_path):
         app = App()
         app.update_idletasks()
         row = app.sample_row()
+        app.set_doc(default_template()["doc"])
+        assert BANNER_FILE.exists(), "thiếu hình banner"
+        assert len(app.editor_images) == 1, "banner không hiện trong trình soạn thảo"
+        assert thumbnail_png(BANNER_FILE, EDITOR_IMAGE_WIDTH), "không tạo được ảnh thu nhỏ"
         msg = build_message(app.cfg, app.current_template(), row)
         parts = [part.get_content_type() for part in msg.walk()]
-        assert BANNER_FILE.exists(), "thiếu hình banner"
         assert "image/jpeg" in parts and "text/html" in parts, parts
         assert row["company"] in msg.get_body(("plain",)).get_content()
-        result = "OK version=%s tk=%s banner=%s" % (
-            APP_VERSION, app.tk.call("info", "patchlevel"), BANNER_FILE.stat().st_size)
+        assert "<strong>Why Join Trust?</strong>" in msg.get_body(("html",)).get_content()
+        result = "OK version=%s tk=%s banner=%s img=%s" % (
+            APP_VERSION, app.tk.call("info", "patchlevel"), BANNER_FILE.stat().st_size, image_engine())
         app.destroy()
         code = 0
     except Exception:

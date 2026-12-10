@@ -5,7 +5,9 @@ Mỗi mail được thay tên công ty riêng, và có màn hình theo dõi ti�
 
 ## Chạy
 
-Cần Python 3.8 trở lên có sẵn tkinter (bản cài từ python.org đã kèm). Không phải cài thêm thư viện nào.
+Cần Python 3.8 trở lên có sẵn tkinter (bản cài từ python.org đã kèm). Không bắt buộc cài thêm thư viện nào.
+Trên Windows/Linux, nếu chạy từ mã nguồn thì nên cài thêm Pillow (`pip install pillow`) để ô soạn hiện được
+ảnh JPG và tự thu nhỏ ảnh lớn; trên macOS và trong bản .exe thì đã có sẵn.
 
 ```bash
 python3 trust_mailer.py
@@ -46,7 +48,11 @@ Vì vậy chỉ phải gửi file .exe cho mỗi người **một lần**; các 
 ## Cách dùng
 
 1. Điền danh sách vào Google Sheet với 3 cột `Email`, `Company`, `Status`, rồi bấm **Tải lại từ Sheet**.
-2. Soạn tiêu đề và nội dung. `{{Company}}` được thay bằng tên công ty của từng dòng; `**chữ**` thành chữ đậm.
+2. Soạn tiêu đề và nội dung trong trình soạn thảo:
+   - `{{Company}}` được thay bằng tên công ty của từng dòng (có nút **Chèn {{Company}}**).
+   - Bôi đen chữ rồi bấm **B** / **I** / **U** (hoặc Ctrl+B / I / U) để in đậm, nghiêng, gạch chân.
+   - Đặt con trỏ vào chỗ muốn có ảnh rồi bấm **Chèn ảnh…** (JPG, PNG, GIF). Xoá ảnh bằng Backspace.
+   - Ảnh rộng hơn 1300px được tự thu nhỏ khi chèn; trong mail ảnh hiển thị rộng tối đa 650px.
 3. Bấm **Xem trước mail** (mở trong trình duyệt), sau đó **Gửi thử** tới email của bạn để kiểm tra.
 4. Bấm **Bắt đầu gửi** và theo dõi tiến trình. Có thể bấm **Dừng** bất cứ lúc nào; lần sau tool gửi tiếp những địa chỉ chưa gửi.
 
@@ -58,5 +64,6 @@ Vì vậy chỉ phải gửi file .exe cho mỗi người **một lần**; các 
 - Dòng thiếu email, email sai định dạng, thiếu tên công ty hoặc trùng email sẽ bị bỏ qua và ghi rõ lý do.
 - Nếu 5 mail liên tiếp bị lỗi hoặc máy chủ từ chối đăng nhập, tool tự dừng.
 - Mật khẩu nằm trong file `.env` cạnh chương trình — đừng gửi file này cho người khác.
-- Muốn đổi hình cuối mail: thay file `assets/banner.jpg`.
+- Ảnh chèn vào nội dung được chép vào `data/images`, nên xoá hay di chuyển file gốc cũng không sao.
+- Mỗi ảnh đều đi kèm trong từng mail; dòng dưới ô soạn cho biết tổng dung lượng ảnh của mỗi mail.
 - Mail gửi qua SMTP không tự xuất hiện trong thư mục "Đã gửi" của webmail.
